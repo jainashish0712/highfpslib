@@ -1,53 +1,32 @@
-# CAHighFPS (Pixel-Style 120Hz/60Hz Refresh Rate Governor & HUD)
+# CAHighFPS (Stock ProMotion, No 80Hz)
 
-Forces iOS applications (such as Instagram) to adopt **Google Pixel-style Smooth Display management**:
-- **Active Scrolling & Touching**: Strictly forced to **120 FPS / 120 Hz** without dropping or fluctuating to 80Hz/90Hz, even during very fast, aggressive flings.
-- **Still / Idle View**: Drops down to **60 FPS / 60 Hz** when content is static to save battery.
-- **Completely Eliminates Intermediate 80Hz/90Hz Tiers**: Bypasses Apple's conservative power-saving downclocks during scroll deceleration.
-- **Includes a 24px x 24px Draggable FPS Picker & Live HUD**: Displays the instantaneous refresh rate live as you scroll and allows tapping to lock between **Pixel Auto**, **Locked 120**, or **Locked 60**.
+Keeps Apple's own ProMotion refresh-rate behaviour in injected apps (such as Instagram), with one change: **whenever iOS could run content at 80Hz (or anything between 61 and 119Hz), it runs at 120Hz instead.**
 
----
-
-## Google Pixel-Style Refresh Behavior
-
-| State | Target Refresh Rate | Behavior |
+| What the app/UIKit asks for | Stock iOS | With CAHighFPS |
 |---|---|---|
-| **Active Scroll / Swipe** | **120 Hz** | Strictly locked to `120/120/120` across `UIScrollView`, `UIGestureRecognizer`, and `CADisplayLink`. |
-| **Scroll Deceleration (Ending)** | **120 Hz** | Smoothly glides to zero velocity without dropping to 80Hz/60Hz mid-deceleration. |
-| **Still / Idle UI (Reading feed)** | **60 Hz** | Automatically scales down to 60Hz to conserve battery. |
-| **Locked 120 (Manual)** | **120 Hz** | Tapping the HUD locks 120Hz constantly, even when idle. |
-| **Locked 60 (Manual)** | **60 Hz** | Tapping the HUD locks 60Hz for maximum battery savings. |
+| Fast content: scrolling, UIKit animations, unconfigured display links (default = "display maximum") | 120Hz **or 80Hz**, system's choice | **120Hz** |
+| Content at 60Hz or below (60fps animations, 30fps video, 24fps) | Apple's choice | Apple's choice (capped at 60, never rounded up to 80) |
+| Static screen | Drops toward 10Hz | Unchanged (drops toward 10Hz) |
+| Low Power Mode, thermal limits, *Limit Frame Rate* accessibility setting | Capped by iOS | Still capped by iOS (cannot be overridden) |
 
 ---
 
-## 24px x 24px Draggable FPS Picker & Live HUD
+## How It Works
 
-A tiny 24px x 24px circular badge floats over the UI:
-- **Live Counter**: Continuously updates and displays the actual screen refresh rate in real-time as you scroll.
-- **Visual Feedback**:
-  - **Green Border**: Running at **120 Hz**.
-  - **Orange Border**: Running at **60 Hz**.
-  - **Blue Flash ("A")**: Switched to **Pixel Auto** mode.
-- **Tap to Toggle Modes**:
-  1. `Pixel Auto` (120Hz scroll / 60Hz idle)
-  2. `Locked 120` (Always 120Hz)
-  3. `Locked 60` (Always 60Hz)
-- **Draggable**: Drag the 24x24 HUD with your finger anywhere on screen to place it wherever you prefer.
+Every frame-rate request the app makes passes through one rule (`NoEightyRange`, identical in `CAHighFPS.m` and `Tweak.x`):
 
----
+- If the request may run above 60Hz (preferred rate, or maximum when no preferred is set, is above 60 or is the 0 "display maximum" default), it is pinned to `CAFrameRateRangeMake(120, 120, 120)`, so iOS has no 80Hz option left.
+- Otherwise the request is passed through unchanged, with its maximum capped at 60.
 
-## How It Eliminates the 80Hz / 90Hz Drops
+Hooked request points:
 
-1. **`UIScrollView` & `UIGestureRecognizer` Interception**:
-   iOS dynamically lowers `_setFrameRateRange:` as scroll velocity drops. CAHighFPS intercepts this and clamps all scrolling updates to `CAFrameRateRangeMake(120, 120, 120)`.
-2. **`CADisplayLink` Lifecycle Enforcement**:
-   Overrides `+displayLinkWithTarget:selector:` and `-addToRunLoop:forMode:` so that all internal display links are created and registered with explicit 120Hz ranges.
-3. **`CALayer addAnimation:forKey:` Interception**:
-   Forces all UIKit deceleration, spring, and offset animations to 120Hz. Safely handles immutable and read-only action animations (such as those in Spotify and LiveContainer) via automatic defensive cloning.
-4. **Metal Triple Buffering**:
-   Forces `CAMetalLayer.maximumDrawableCount = 3` to prevent GPU frame pipeline hitches at 120Hz.
-5. **Read-Only Info.plist Interception**:
-   Guarantees `CADisableMinimumFrameDurationOnPhone` returns `@YES` without modifying frozen bundle dictionaries.
+1. **`CADisplayLink`**: `setPreferredFrameRateRange:`, `setPreferredFramesPerSecond:`, and `addToRunLoop:forMode:` (for links the app never configured).
+2. **`UIScrollView` / `UIGestureRecognizer`**: private `_setFrameRateRange:` / `_frameRateRange` requests UIKit makes while scrolling.
+3. **`CAAnimation` / `CALayer`**: `setPreferredFrameRateRange:`, `addAnimation:forKey:` (applied before the layer copies the animation; read-only animations, as in Spotify and LiveContainer, are handled via a defensive copy), and private `_setFrameRateRange:` / `_frameRateRange`.
+4. **Metal**: `presentAfterMinimumDuration:` / `presentDrawable:afterMinimumDuration:` intervals shorter than a 60Hz frame become 1/120s; longer ones pass through.
+5. **Info.plist**: `CADisableMinimumFrameDurationOnPhone` reads as `YES` (without it iOS caps app animations at 60Hz), without modifying frozen bundle dictionaries.
+
+There is no on-screen HUD: an app-side display link cannot see the real panel rate, and keeping one running would itself hold the screen at 120Hz. To verify behaviour, profile on a ProMotion device with Xcode Instruments (Core Animation FPS / Animation Hitches).
 
 ---
 
@@ -56,8 +35,25 @@ A tiny 24px x 24px circular badge floats over the UI:
 The repository includes [`.github/workflows/build.yml`](.github/workflows/build.yml):
 - Automatically triggers on every push to any branch.
 - Runs runtime test suite (`tests/test_cahighfps.m`) to verify stability.
-- Builds universal `arm64` + `arm64e` iOS dylib.
-- Attaches **only `CAHighFPS.dylib`** directly to GitHub Releases.
+- Builds universal `arm64` + `arm64e` iOS dylibs: `CAHighFPS.dylib` (daily use) and `CAHighFPS-debug.dylib` (checking).
+- Uploads both as the workflow artifact on every push; on `main`/`master`/tags also attaches them to GitHub Releases.
+
+---
+
+## Checking It Works (no Mac needed)
+
+Inject `CAHighFPS-debug.dylib` instead of `CAHighFPS.dylib`. A small badge appears top-left (touches pass through it):
+
+```
+→120 scroll:12 gest:3 anim:340 link:2 | ≤60 kept:5
+last: scroll 80-120/120 → 120-120/120
+```
+
+- **`scroll` rising while you scroll the feed** = UIKit's scroll requests go through the tweak and anything that could have been 80Hz is being pinned to 120. This is the main check.
+- **`scroll` staying at 0 while scrolling** = Instagram's scrolling doesn't use the hooked path, so 80Hz drops may remain. Please report it.
+- `last` shows the most recent request that was changed: what was asked for → what was sent to iOS.
+
+The badge shows that the requests were changed, not the panel's actual refresh rate (no public iOS API reports that). Switch back to `CAHighFPS.dylib` for daily use.
 
 ---
 

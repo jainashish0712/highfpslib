@@ -1,0 +1,2009 @@
+diff --git a/.github/workflows/build.yml b/.github/workflows/build.yml
+index e1b5992..d0feb9e 100644
+--- a/.github/workflows/build.yml
++++ b/.github/workflows/build.yml
+@@ -36,7 +36,9 @@ jobs:
+             tests/test_cahighfps.m CAHighFPS.m -o run_tests
+           ./run_tests
+ 
++      # Runs even if the macOS host tests failed (the job still ends red), so the iOS dylib is always produced.
+       - name: Compile Universal iOS CAHighFPS.dylib
++        if: ${{ !cancelled() }}
+         run: |
+           SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
+           echo "Using iPhoneOS SDK at: $SDK_PATH"
+@@ -58,8 +60,34 @@ jobs:
+             -install_name @rpath/CAHighFPS.dylib \
+             CAHighFPS.m -o CAHighFPS.dylib
+ 
++      # Debug variant: same tweak plus an on-screen badge showing which requests were promoted to 120Hz.
++      # Its failure must never cost the release dylib.
++      - name: Compile Debug CAHighFPS-debug.dylib
++        if: ${{ !cancelled() }}
++        continue-on-error: true
++        run: |
++          SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
++          xcrun -sdk iphoneos clang -O3 \
++            -arch arm64 -arch arm64e \
++            -shared -dynamiclib \
++            -fobjc-arc \
++            -isysroot "$SDK_PATH" \
++            -miphoneos-version-min=15.0 \
++            -Wno-deprecated-declarations \
++            -Wno-unguarded-availability-new \
++            -DCAHIGHFPS_DEBUG=1 \
++            -framework Foundation \
++            -framework UIKit \
++            -framework QuartzCore \
++            -framework CoreGraphics \
++            -framework Metal \
++            -install_name @rpath/CAHighFPS-debug.dylib \
++            CAHighFPS.m -o CAHighFPS-debug.dylib
++
+       - name: Code Sign and Verify Binary
++        if: ${{ !cancelled() }}
+         run: |
++          if [ -f CAHighFPS-debug.dylib ]; then codesign -f -s - CAHighFPS-debug.dylib; fi
+           codesign -f -s - CAHighFPS.dylib
+           echo "Binary details:"
+           file CAHighFPS.dylib
+@@ -69,10 +97,13 @@ jobs:
+           otool -L CAHighFPS.dylib
+ 
+       - name: Upload Artifact
++        if: ${{ !cancelled() }}
+         uses: actions/upload-artifact@v4
+         with:
+           name: CAHighFPS.dylib
+-          path: CAHighFPS.dylib
++          path: |
++            CAHighFPS.dylib
++            CAHighFPS-debug.dylib
+ 
+       - name: Create or Update GitHub Release
+         uses: softprops/action-gh-release@v2
+@@ -81,6 +112,8 @@ jobs:
+           tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'latest' }}
+           name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'CAHighFPS Latest Build' }}
+           prerelease: ${{ !startsWith(github.ref, 'refs/tags/') }}
+-          files: CAHighFPS.dylib
++          files: |
++            CAHighFPS.dylib
++            CAHighFPS-debug.dylib
+         env:
+           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+diff --git a/CAHighFPS.m b/CAHighFPS.m
+index 21cb835..cc7c73a 100644
+--- a/CAHighFPS.m
++++ b/CAHighFPS.m
+@@ -2,7 +2,6 @@
+ #import <QuartzCore/QuartzCore.h>
+ #import <Metal/Metal.h>
+ #import <objc/runtime.h>
+-#import <objc/message.h>
+ #include <TargetConditionals.h>
+ 
+ #if TARGET_OS_IOS
+@@ -30,588 +29,215 @@ static inline CAFrameRateRange CAFrameRateRangeMake(float minimum, float maximum
+ #endif
+ 
+ #define FPS_HIGH 120.0f
+-#define FPS_LOW 30.0f
+-#define FPS_HIGH_INT 120
+-#define FPS_LOW_INT 30
+-
+-typedef NS_ENUM(NSInteger, FPSMode) {
+-    FPSModeAuto = 0,    // Dynamic 120Hz active / 30FPS idle
+-    FPSModeLock120 = 1  // Force 120Hz constant
+-};
+-
+-typedef NS_ENUM(NSInteger, GovernorState) {
+-    GovernorStateIdle = 0,   // 30FPS Deep Sleep
+-    GovernorStateActive = 1  // 120Hz Active Motion
+-};
+-
+-static FPSMode s_fpsMode = FPSModeAuto;
+-static GovernorState s_currentState = GovernorStateIdle;
+-static CFTimeInterval s_lastMovementTime = 0.0;
+-static BOOL s_isInteracting = NO;
+-
+-#pragma mark - Zero-Stutter Kinematic Refresh Governor
+-
+-static inline BOOL IsMotionActive(void) {
+-    if (s_fpsMode == FPSModeLock120) return YES;
+-    if (s_isInteracting) return YES;
+-    CFTimeInterval now = CACurrentMediaTime();
+-    // 1000ms (1.0s) settling delay before dropping from 120fps to 30fps
+-    return (now - s_lastMovementTime) < 1.0;
+-}
++#define FPS_STOCK_MAX 60.0f   // at or below this, Apple's own choice is kept
+ 
+-static inline float GetEffectiveTargetFPS(void) {
+-    if (s_fpsMode == FPSModeLock120) {
+-        s_currentState = GovernorStateActive;
+-        return FPS_HIGH;
+-    }
+-    if (IsMotionActive()) {
+-        s_currentState = GovernorStateActive;
+-        return FPS_HIGH;
+-    } else {
+-        s_currentState = GovernorStateIdle;
+-        return FPS_LOW;
++#pragma mark - Stock-Except-80 Rule
++
++// Stock iOS behaviour, except 80Hz: a request that may run above 60Hz is pinned to 120 so iOS
++// can't settle on 80; a request at or below 60Hz keeps Apple's choice, capped at 60 so it can't
++// be rounded up to 80. A 0 maximum/preferred means "display maximum", i.e. above 60.
++static inline CAFrameRateRange NoEightyRange(CAFrameRateRange r) {
++    float target = (r.preferred > 0.0f) ? r.preferred : r.maximum;
++    if (target <= 0.0f || target > FPS_STOCK_MAX) {
++        return CAFrameRateRangeMake(FPS_HIGH, FPS_HIGH, FPS_HIGH);
+     }
++    float maximum = (r.maximum <= 0.0f || r.maximum > FPS_STOCK_MAX) ? FPS_STOCK_MAX : r.maximum;
++    float minimum = (r.minimum > maximum) ? maximum : r.minimum;
++    return CAFrameRateRangeMake(minimum, maximum, r.preferred);
+ }
+ 
+-static inline CAFrameRateRange GetCurrentFrameRateRange(void) {
+-    float fps = GetEffectiveTargetFPS();
+-    return CAFrameRateRangeMake(fps, fps, fps);
++static inline BOOL RangeEqual(CAFrameRateRange a, CAFrameRateRange b) {
++    return a.minimum == b.minimum && a.maximum == b.maximum && a.preferred == b.preferred;
+ }
+ 
+-#pragma mark - Method Swizzling Utilities
+-
+-static void SwizzleInstanceMethod(Class cls, SEL origSEL, SEL swizzledSEL) {
+-    if (!cls) return;
+-    Method origMethod = class_getInstanceMethod(cls, origSEL);
+-    Method swizzledMethod = class_getInstanceMethod(cls, swizzledSEL);
+-    if (!origMethod || !swizzledMethod) return;
+-
+-    BOOL didAddMethod = class_addMethod(cls,
+-                                        origSEL,
+-                                        method_getImplementation(swizzledMethod),
+-                                        method_getTypeEncoding(swizzledMethod));
+-    if (didAddMethod) {
+-        class_replaceMethod(cls,
+-                            swizzledSEL,
+-                            method_getImplementation(origMethod),
+-                            method_getTypeEncoding(origMethod));
+-    } else {
+-        method_exchangeImplementations(origMethod, swizzledMethod);
+-    }
++// Legacy fps API: 0 means "display maximum".
++static inline NSInteger NoEightyFPS(NSInteger fps) {
++    return (fps <= 0 || fps > (NSInteger)FPS_STOCK_MAX) ? (NSInteger)FPS_HIGH : fps;
+ }
+ 
+-static void SwizzleClassMethod(Class cls, SEL origSEL, SEL swizzledSEL) {
+-    if (!cls) return;
+-    Class metaCls = object_getClass((id)cls);
+-    if (!metaCls) return;
+-    SwizzleInstanceMethod(metaCls, origSEL, swizzledSEL);
++// Metal: an interval shorter than a 60Hz frame asks for more than 60fps, so give it 120.
++static inline CFTimeInterval NoEightyDuration(CFTimeInterval duration) {
++    return (duration < (1.0 / FPS_STOCK_MAX) * 0.99) ? (1.0 / FPS_HIGH) : duration;
+ }
+ 
+-#if TARGET_OS_IOS
+-#pragma mark - Real-Time Live Tracker HUD Modal (Rich Debug Display)
+-
+-@interface FPSOverlayWindow : UIWindow
+-@property (nonatomic, strong) UILabel *fpsLabel;
+-@property (nonatomic, strong) UILabel *stateLabel;
+-@property (nonatomic, strong) UILabel *detailLabel;
+-@property (nonatomic, strong) UIView *separatorLine;
+-@property (nonatomic, strong) UIPanGestureRecognizer *panGesture;
+-@property (nonatomic, strong) UITapGestureRecognizer *tapGesture;
+-@property (nonatomic, assign) CFTimeInterval lastFlashTime;
+-+ (instancetype)sharedInstance;
+-- (void)updateDebugWithFPS:(int)fps durationMs:(double)ms state:(GovernorState)state;
+-- (void)ensureSceneAttachment;
+-@end
++#pragma mark - Debug Badge (only in builds made with -DCAHIGHFPS_DEBUG=1)
+ 
+-@implementation FPSOverlayWindow
++typedef NS_ENUM(int, NoEightySource) { SrcScroll, SrcGesture, SrcAnim, SrcLink, SrcCount };
+ 
+-+ (instancetype)sharedInstance {
+-    static FPSOverlayWindow *overlay = nil;
+-    static dispatch_once_t onceToken;
+-    dispatch_once(&onceToken, ^{
+-        overlay = [[FPSOverlayWindow alloc] init];
+-    });
+-    return overlay;
+-}
++#if CAHIGHFPS_DEBUG && TARGET_OS_IOS
++#import <stdatomic.h>
++#import <os/lock.h>
+ 
+-- (BOOL)canBecomeKeyWindow {
+-    return NO;
+-}
++// Shows which request paths the rule actually changed. It has no display link and only redraws
++// (at most ~3x/s) while requests are being changed, so it doesn't hold the screen at 120 itself.
++static const char *kSourceNames[SrcCount] = { "scroll", "gesture", "anim", "link" };
++static atomic_uint s_pinned[SrcCount];
++static atomic_uint s_capped;
++static os_unfair_lock s_lastLock = OS_UNFAIR_LOCK_INIT;
++static char s_last[96];
++static atomic_bool s_renderScheduled;
++static UIWindow *s_badge;       // main thread only
++static UILabel *s_badgeLabel;   // main thread only
+ 
+-- (void)ensureSceneAttachment {
+-    if (@available(iOS 13.0, *)) {
+-        UIWindowScene *currentScene = self.windowScene;
+-        if (!currentScene || currentScene.activationState != UISceneActivationStateForegroundActive) {
+-            for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+-                if ([scene isKindOfClass:[UIWindowScene class]] &&
+-                    scene.activationState == UISceneActivationStateForegroundActive) {
+-                    self.windowScene = (UIWindowScene *)scene;
+-                    break;
+-                }
++static void RenderBadge(void) {
++    if (!s_badge) {
++        UIWindowScene *scene = nil;
++        for (UIScene *candidate in [UIApplication sharedApplication].connectedScenes) {
++            if ([candidate isKindOfClass:[UIWindowScene class]] &&
++                candidate.activationState == UISceneActivationStateForegroundActive) {
++                scene = (UIWindowScene *)candidate;
++                break;
+             }
+         }
+-    }
+-    if (self.hidden) {
+-        self.hidden = NO;
+-    }
+-}
+-
+-- (instancetype)init {
+-    CGRect frame = CGRectMake(16, 60, 144, 36);
+-    self = [super initWithFrame:frame];
+-    if (self) {
+-        self.windowLevel = UIWindowLevelAlert + 1000.0f;
+-        self.backgroundColor = [UIColor colorWithWhite:0.04f alpha:0.92f];
+-        self.layer.cornerRadius = 8.0f;
+-        self.layer.borderWidth = 1.5f;
+-        self.layer.borderColor = [UIColor colorWithRed:0.0f green:0.9f blue:0.46f alpha:1.0f].CGColor;
+-        self.layer.masksToBounds = YES;
+-        self.clipsToBounds = YES;
+-
+-        _fpsLabel = [[UILabel alloc] initWithFrame:CGRectMake(6, 2, 92, 16)];
+-        _fpsLabel.textAlignment = NSTextAlignmentLeft;
+-        _fpsLabel.font = [UIFont monospacedDigitSystemFontOfSize:8.5 weight:UIFontWeightBold];
+-        _fpsLabel.textColor = [UIColor whiteColor];
+-        _fpsLabel.text = @"120 FPS (8.3ms)";
+-        _fpsLabel.adjustsFontSizeToFitWidth = YES;
+-        _fpsLabel.minimumScaleFactor = 0.6;
+-        [self addSubview:_fpsLabel];
+-
+-        _stateLabel = [[UILabel alloc] initWithFrame:CGRectMake(100, 2, 38, 16)];
+-        _stateLabel.textAlignment = NSTextAlignmentRight;
+-        _stateLabel.font = [UIFont monospacedDigitSystemFontOfSize:8.5 weight:UIFontWeightBold];
+-        _stateLabel.textColor = [UIColor colorWithRed:0.0f green:0.9f blue:0.46f alpha:1.0f];
+-        _stateLabel.text = @"[ACT]";
+-        _stateLabel.adjustsFontSizeToFitWidth = YES;
+-        _stateLabel.minimumScaleFactor = 0.6;
+-        [self addSubview:_stateLabel];
+-
+-        _separatorLine = [[UIView alloc] initWithFrame:CGRectMake(4, 18, 136, 1)];
+-        _separatorLine.backgroundColor = [UIColor colorWithWhite:1.0f alpha:0.18f];
+-        [self addSubview:_separatorLine];
+-
+-        _detailLabel = [[UILabel alloc] initWithFrame:CGRectMake(6, 19, 132, 15)];
+-        _detailLabel.textAlignment = NSTextAlignmentLeft;
+-        _detailLabel.font = [UIFont monospacedDigitSystemFontOfSize:7.5 weight:UIFontWeightMedium];
+-        _detailLabel.textColor = [UIColor colorWithWhite:0.82f alpha:1.0f];
+-        _detailLabel.text = @"MODE:AUTO | TOUCH:1";
+-        _detailLabel.adjustsFontSizeToFitWidth = YES;
+-        _detailLabel.minimumScaleFactor = 0.5;
+-        [self addSubview:_detailLabel];
+-
+-        _panGesture = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
+-        [self addGestureRecognizer:_panGesture];
+-
+-        _tapGesture = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleTap:)];
+-        [self addGestureRecognizer:_tapGesture];
+-
++        if (!scene) return; // no foreground scene yet; the next change retries
++        s_badge = [[UIWindow alloc] initWithWindowScene:scene];
++        s_badge.frame = CGRectMake(8, 50, 250, 30);
++        s_badge.windowLevel = UIWindowLevelAlert + 1000.0f;
++        s_badge.userInteractionEnabled = NO; // touches pass through to the app
+         UIViewController *vc = [[UIViewController alloc] init];
+-        vc.view.backgroundColor = [UIColor clearColor];
+-        self.rootViewController = vc;
+-
+-        [self ensureSceneAttachment];
+-        [[NSNotificationCenter defaultCenter] addObserver:self
+-                                                 selector:@selector(ensureSceneAttachment)
+-                                                     name:UISceneDidActivateNotification
+-                                                   object:nil];
+-        [[NSNotificationCenter defaultCenter] addObserver:self
+-                                                 selector:@selector(ensureSceneAttachment)
+-                                                     name:UIWindowDidBecomeVisibleNotification
+-                                                   object:nil];
+-
+-        self.hidden = NO;
+-    }
+-    return self;
+-}
+-
+-- (void)handlePan:(UIPanGestureRecognizer *)pan {
+-    CGPoint translation = [pan translationInView:self];
+-    CGRect frame = self.frame;
+-    frame.origin.x += translation.x;
+-    frame.origin.y += translation.y;
+-
+-    CGRect screenBounds = [UIScreen mainScreen].bounds;
+-    CGFloat minX = 4.0f;
+-    CGFloat maxX = screenBounds.size.width - frame.size.width - 4.0f;
+-    CGFloat minY = 28.0f;
+-    CGFloat maxY = screenBounds.size.height - frame.size.height - 28.0f;
+-
+-    if (frame.origin.x < minX) frame.origin.x = minX;
+-    if (frame.origin.x > maxX) frame.origin.x = maxX;
+-    if (frame.origin.y < minY) frame.origin.y = minY;
+-    if (frame.origin.y > maxY) frame.origin.y = maxY;
+-
+-    self.frame = frame;
+-    [pan setTranslation:CGPointMake(0, 0) inView:self];
+-}
+-
+-- (void)handleTap:(UITapGestureRecognizer *)tap {
+-    s_fpsMode = (s_fpsMode + 1) % 2;
+-
+-    if (@available(iOS 10.0, *)) {
+-        UIImpactFeedbackGenerator *haptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+-        [haptic impactOccurred];
+-    }
+-
+-    _lastFlashTime = CACurrentMediaTime();
+-    if (s_fpsMode == FPSModeLock120) {
+-        self.fpsLabel.text = @"MODE: LOCK 120";
+-        self.stateLabel.text = @"[LCK]";
+-        UIColor *purpleColor = [UIColor colorWithRed:0.88f green:0.25f blue:0.98f alpha:1.0f];
+-        self.stateLabel.textColor = purpleColor;
+-        self.layer.borderColor = purpleColor.CGColor;
+-        self.detailLabel.text = @"LOCKED TO CONSTANT 120Hz";
+-        self.detailLabel.textColor = purpleColor;
+-    } else {
+-        self.fpsLabel.text = @"MODE: AUTO DYNAMIC";
+-        self.stateLabel.text = (s_currentState == GovernorStateActive) ? @"[ACT]" : @"[IDL]";
+-        UIColor *blueColor = [UIColor colorWithRed:0.0f green:0.75f blue:1.0f alpha:1.0f];
+-        self.stateLabel.textColor = blueColor;
+-        self.layer.borderColor = blueColor.CGColor;
+-        self.detailLabel.text = @"120Hz MOTION ↔ 30FPS SLEEP";
+-        self.detailLabel.textColor = blueColor;
+-    }
+-}
+-
+-- (void)updateDebugWithFPS:(int)fps durationMs:(double)ms state:(GovernorState)state {
+-    [self ensureSceneAttachment];
+-
+-    if (CACurrentMediaTime() - _lastFlashTime < 0.5) return;
+-
+-    CFTimeInterval now = CACurrentMediaTime();
+-    self.fpsLabel.text = [NSString stringWithFormat:@"%d FPS (%.1fms)", fps, ms];
+-
+-    if (s_fpsMode == FPSModeLock120) {
+-        self.stateLabel.text = @"[LCK]";
+-        UIColor *purpleColor = [UIColor colorWithRed:0.88f green:0.25f blue:0.98f alpha:1.0f];
+-        self.stateLabel.textColor = purpleColor;
+-        self.layer.borderColor = purpleColor.CGColor;
+-        self.detailLabel.text = @"MODE:LOCK120 | CONSTANT 120";
+-        self.detailLabel.textColor = purpleColor;
+-    } else if (state == GovernorStateActive) {
+-        UIColor *greenColor = [UIColor colorWithRed:0.0f green:0.9f blue:0.46f alpha:1.0f];
+-        self.stateLabel.text = @"[ACT]";
+-        self.stateLabel.textColor = greenColor;
+-        self.layer.borderColor = greenColor.CGColor;
+-
+-        if (s_isInteracting) {
+-            self.detailLabel.text = @"MODE:AUTO | TOUCH CONTACT (120Hz)";
+-        } else {
+-            double remaining = (1.0 - (now - s_lastMovementTime)) * 1000.0;
+-            if (remaining < 0) remaining = 0;
+-            self.detailLabel.text = [NSString stringWithFormat:@"MODE:AUTO | SETTLING (%.0fms)", remaining];
+-        }
+-        self.detailLabel.textColor = [UIColor colorWithWhite:0.85f alpha:1.0f];
+-    } else {
+-        UIColor *blueColor = [UIColor colorWithRed:0.0f green:0.75f blue:1.0f alpha:1.0f];
+-        self.stateLabel.text = @"[IDL]";
+-        self.stateLabel.textColor = blueColor;
+-        self.layer.borderColor = blueColor.CGColor;
+-
+-        double idleSeconds = now - s_lastMovementTime;
+-        self.detailLabel.text = [NSString stringWithFormat:@"MODE:AUTO | 30FPS SLEEP (IDLE %.1fs)", idleSeconds];
+-        self.detailLabel.textColor = blueColor;
++        vc.view.backgroundColor = [UIColor colorWithWhite:0.0f alpha:0.75f];
++        vc.view.layer.cornerRadius = 6.0f;
++        s_badgeLabel = [[UILabel alloc] initWithFrame:CGRectMake(6, 1, 238, 28)];
++        s_badgeLabel.numberOfLines = 2;
++        s_badgeLabel.font = [UIFont monospacedDigitSystemFontOfSize:9.0 weight:UIFontWeightSemibold];
++        s_badgeLabel.textColor = [UIColor whiteColor];
++        s_badgeLabel.adjustsFontSizeToFitWidth = YES;
++        s_badgeLabel.minimumScaleFactor = 0.6;
++        [vc.view addSubview:s_badgeLabel];
++        s_badge.rootViewController = vc;
++        s_badge.hidden = NO;
++    }
++    char last[sizeof(s_last)];
++    os_unfair_lock_lock(&s_lastLock);
++    memcpy(last, s_last, sizeof(last));
++    os_unfair_lock_unlock(&s_lastLock);
++    s_badgeLabel.text = [NSString stringWithFormat:@"→120 scroll:%u gest:%u anim:%u link:%u | ≤60 kept:%u\nlast: %s",
++                         atomic_load(&s_pinned[SrcScroll]), atomic_load(&s_pinned[SrcGesture]),
++                         atomic_load(&s_pinned[SrcAnim]), atomic_load(&s_pinned[SrcLink]),
++                         atomic_load(&s_capped), last];
++}
++
++// May be called from any thread (animations and display links are not main-thread only).
++static void DebugNote(NoEightySource src, CAFrameRateRange from, CAFrameRateRange to) {
++    if (to.minimum == FPS_HIGH) atomic_fetch_add(&s_pinned[src], 1);
++    else atomic_fetch_add(&s_capped, 1);
++    os_unfair_lock_lock(&s_lastLock);
++    snprintf(s_last, sizeof(s_last), "%s %g-%g/%g → %g-%g/%g", kSourceNames[src],
++             from.minimum, from.maximum, from.preferred, to.minimum, to.maximum, to.preferred);
++    os_unfair_lock_unlock(&s_lastLock);
++    if (!atomic_exchange(&s_renderScheduled, 1)) {
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
++            atomic_store(&s_renderScheduled, 0);
++            RenderBadge();
++        });
+     }
+ }
+-
+-@end
+-#endif
+-
+-#pragma mark - Heartbeat DisplayLink Driver
+-
+-@interface HighFPSDriver : NSObject
+-#if TARGET_OS_IOS
+-@property (nonatomic, strong) CADisplayLink *displayLink;
+-@property (nonatomic, assign) CFTimeInterval lastHUDUpdateTime;
+ #endif
+-+ (instancetype)sharedInstance;
+-- (void)start;
+-- (void)stop;
+-- (void)resume;
+-- (void)pause;
+-@end
+-
+-@implementation HighFPSDriver
+-
+-+ (instancetype)sharedInstance {
+-    static HighFPSDriver *driver = nil;
+-    static dispatch_once_t onceToken;
+-    dispatch_once(&onceToken, ^{
+-        driver = [[HighFPSDriver alloc] init];
+-    });
+-    return driver;
+-}
+ 
+-- (instancetype)init {
+-    self = [super init];
+-    if (self) {
+-#if TARGET_OS_IOS
+-        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+-        [nc addObserver:self selector:@selector(start) name:UIApplicationDidFinishLaunchingNotification object:nil];
+-        [nc addObserver:self selector:@selector(resume) name:UIApplicationDidBecomeActiveNotification object:nil];
+-        [nc addObserver:self selector:@selector(pause) name:UIApplicationWillResignActiveNotification object:nil];
+-        [nc addObserver:self selector:@selector(pause) name:UIApplicationDidEnterBackgroundNotification object:nil];
++// NoEightyRange plus, in debug builds, a badge note whenever the rule changed the request.
++static inline CAFrameRateRange MapRange(NoEightySource src, CAFrameRateRange r) {
++    CAFrameRateRange mapped = NoEightyRange(r);
++#if CAHIGHFPS_DEBUG && TARGET_OS_IOS
++    if (!RangeEqual(r, mapped)) DebugNote(src, r, mapped);
++#else
++    (void)src;
+ #endif
+-    }
+-    return self;
++    return mapped;
+ }
+ 
+-#if TARGET_OS_IOS
+-- (void)onDisplayLinkTick:(CADisplayLink *)link {
+-    CAFrameRateRange range = GetCurrentFrameRateRange();
+-    if (@available(iOS 15.0, *)) {
+-        link.preferredFrameRateRange = range;
+-    }
+-
+-    CFTimeInterval now = CACurrentMediaTime();
+-    if (now - _lastHUDUpdateTime >= 0.05) {
+-        _lastHUDUpdateTime = now;
+-        CFTimeInterval duration = link.targetTimestamp - link.timestamp;
+-        double ms = (duration > 0.0001) ? (duration * 1000.0) : 8.33;
+-        int currentFPS = (duration > 0.001) ? (int)lround(1.0 / duration) : 120;
+-        [[FPSOverlayWindow sharedInstance] updateDebugWithFPS:currentFPS durationMs:ms state:s_currentState];
+-    }
+-}
+-#endif
+-
+-- (void)start {
+-    if (![NSThread isMainThread]) {
+-        dispatch_async(dispatch_get_main_queue(), ^{
+-            [self start];
+-        });
+-        return;
+-    }
+-
+-#if TARGET_OS_IOS
+-    [FPSOverlayWindow sharedInstance];
+-
+-    if (self.displayLink) {
+-        self.displayLink.paused = NO;
+-        return;
+-    }
+-
+-    @try {
+-        self.displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onDisplayLinkTick:)];
+-
+-        if (@available(iOS 15.0, *)) {
+-            self.displayLink.preferredFrameRateRange = GetCurrentFrameRateRange();
+-        }
+-
+-        if ([self.displayLink respondsToSelector:@selector(setPreferredFramesPerSecond:)]) {
+-            self.displayLink.preferredFramesPerSecond = FPS_HIGH_INT;
+-        }
+-        if ([self.displayLink respondsToSelector:@selector(setFrameInterval:)]) {
+-            self.displayLink.frameInterval = 1;
+-        }
+-
+-        [self.displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+-    } @catch (NSException *exception) {
+-        NSLog(@"[CAHighFPS] Warning: Failed to initialize display link: %@", exception);
+-    }
+-#endif
+-}
++#pragma mark - Method Swizzling Utilities
+ 
+-- (void)resume {
+-    if (![NSThread isMainThread]) {
+-        dispatch_async(dispatch_get_main_queue(), ^{
+-            [self resume];
+-        });
+-        return;
+-    }
++static void SwizzleInstanceMethod(Class cls, SEL origSEL, SEL swizzledSEL) {
++    if (!cls) return;
++    Method origMethod = class_getInstanceMethod(cls, origSEL);
++    Method swizzledMethod = class_getInstanceMethod(cls, swizzledSEL);
++    if (!origMethod || !swizzledMethod) return;
+ 
+-#if TARGET_OS_IOS
+-    if (self.displayLink) {
+-        self.displayLink.paused = NO;
++    BOOL didAddMethod = class_addMethod(cls,
++                                        origSEL,
++                                        method_getImplementation(swizzledMethod),
++                                        method_getTypeEncoding(swizzledMethod));
++    if (didAddMethod) {
++        class_replaceMethod(cls,
++                            swizzledSEL,
++                            method_getImplementation(origMethod),
++                            method_getTypeEncoding(origMethod));
+     } else {
+-        [self start];
+-    }
+-#endif
+-}
+-
+-- (void)pause {
+-    if (![NSThread isMainThread]) {
+-        dispatch_async(dispatch_get_main_queue(), ^{
+-            [self pause];
+-        });
+-        return;
+-    }
+-
+-#if TARGET_OS_IOS
+-    if (self.displayLink) {
+-        self.displayLink.paused = YES;
+-    }
+-#endif
+-}
+-
+-- (void)stop {
+-    if (![NSThread isMainThread]) {
+-        dispatch_async(dispatch_get_main_queue(), ^{
+-            [self stop];
+-        });
+-        return;
+-    }
+-
+-#if TARGET_OS_IOS
+-    if (self.displayLink) {
+-        [self.displayLink invalidate];
+-        self.displayLink = nil;
++        method_exchangeImplementations(origMethod, swizzledMethod);
+     }
+-#endif
+ }
+ 
+-@end
+-
+ #if TARGET_OS_IOS
+ #pragma mark - CADisplayLink Hooks
+ 
++static __thread BOOL s_inSetFPS; // guards against CA's fps/range setters calling each other
++
+ @interface CADisplayLink (HighFPS)
+ @end
+ 
+ @implementation CADisplayLink (HighFPS)
+ 
+-+ (CADisplayLink *)highfps_displayLinkWithTarget:(id)target selector:(SEL)sel {
+-    CADisplayLink *link = [self highfps_displayLinkWithTarget:target selector:sel];
+-    if (link) {
+-        if (@available(iOS 15.0, *)) {
+-            link.preferredFrameRateRange = GetCurrentFrameRateRange();
+-        }
+-        if ([link respondsToSelector:@selector(setPreferredFramesPerSecond:)]) {
+-            link.preferredFramesPerSecond = (NSInteger)GetEffectiveTargetFPS();
+-        }
+-        if ([link respondsToSelector:@selector(setFrameInterval:)]) {
+-            link.frameInterval = 1;
+-        }
+-    }
+-    return link;
+-}
+-
+ - (void)highfps_addToRunLoop:(NSRunLoop *)runloop forMode:(NSRunLoopMode)mode {
+     if (@available(iOS 15.0, *)) {
+-        self.preferredFrameRateRange = GetCurrentFrameRateRange();
+-    }
+-    if ([self respondsToSelector:@selector(setPreferredFramesPerSecond:)]) {
+-        self.preferredFramesPerSecond = (NSInteger)GetEffectiveTargetFPS();
+-    }
+-    if ([self respondsToSelector:@selector(setFrameInterval:)]) {
+-        self.frameInterval = 1;
++        // A link the app never configured runs at "display maximum", where iOS may pick 80.
++        if (self.preferredFramesPerSecond == 0) {
++            self.preferredFrameRateRange = self.preferredFrameRateRange; // re-set through the hook below
++        }
+     }
+     [self highfps_addToRunLoop:runloop forMode:mode];
+ }
+ 
+ - (void)highfps_setPreferredFrameRateRange:(CAFrameRateRange)range {
+-    [self highfps_setPreferredFrameRateRange:GetCurrentFrameRateRange()];
+-}
+-
+-- (CAFrameRateRange)highfps_preferredFrameRateRange {
+-    return GetCurrentFrameRateRange();
++    [self highfps_setPreferredFrameRateRange:MapRange(SrcLink, range)];
+ }
+ 
+ - (void)highfps_setPreferredFramesPerSecond:(NSInteger)fps {
+-    [self highfps_setPreferredFramesPerSecond:(NSInteger)GetEffectiveTargetFPS()];
+-}
+-
+-- (NSInteger)highfps_preferredFramesPerSecond {
+-    return (NSInteger)GetEffectiveTargetFPS();
+-}
+-
+-- (void)highfps_setFrameInterval:(NSInteger)interval {
+-    [self highfps_setFrameInterval:1];
+-}
+-
+-- (NSInteger)highfps_frameInterval {
+-    return 1;
++    NSInteger mapped = NoEightyFPS(fps);
++#if CAHIGHFPS_DEBUG
++    if (mapped != fps) (void)MapRange(SrcLink, CAFrameRateRangeMake(0, (float)fps, (float)fps)); // badge note only
++#endif
++    [self highfps_setPreferredFramesPerSecond:mapped];
++    if (s_inSetFPS) return;
++    if (@available(iOS 15.0, *)) {
++        // fps alone leaves a range iOS may satisfy at 80; pin it too.
++        if (mapped == (NSInteger)FPS_HIGH) {
++            s_inSetFPS = YES;
++            self.preferredFrameRateRange = CAFrameRateRangeMake(FPS_HIGH, FPS_HIGH, FPS_HIGH);
++            s_inSetFPS = NO;
++        }
++    }
+ }
+ 
+ @end
+ 
+-#pragma mark - UIScrollView Kinematic Settling Hooks
++#pragma mark - UIScrollView / UIGestureRecognizer Hooks (private UIKit frame-rate requests)
+ 
+ @interface UIScrollView (HighFPS)
+ @end
+ 
+ @implementation UIScrollView (HighFPS)
+ 
+-- (void)highfps_setContentOffset:(CGPoint)contentOffset {
+-    if (self.isDragging || self.isDecelerating) {
+-        s_lastMovementTime = CACurrentMediaTime();
+-    }
+-    [self highfps_setContentOffset:contentOffset];
+-}
+-
+ - (void)highfps_setFrameRateRange:(CAFrameRateRange)range {
+-    s_lastMovementTime = CACurrentMediaTime();
+-    [self highfps_setFrameRateRange:GetCurrentFrameRateRange()];
++    [self highfps_setFrameRateRange:MapRange(SrcScroll, range)];
+ }
+ 
+ - (CAFrameRateRange)highfps_frameRateRange {
+-    return GetCurrentFrameRateRange();
++    return MapRange(SrcScroll, [self highfps_frameRateRange]);
+ }
+ 
+ @end
+ 
+-#pragma mark - UIGestureRecognizer Touch Interaction Hooks
+-
+ @interface UIGestureRecognizer (HighFPS)
+ @end
+ 
+ @implementation UIGestureRecognizer (HighFPS)
+ 
+ - (void)highfps_setFrameRateRange:(CAFrameRateRange)range {
+-    s_lastMovementTime = CACurrentMediaTime();
+-    [self highfps_setFrameRateRange:GetCurrentFrameRateRange()];
++    [self highfps_setFrameRateRange:MapRange(SrcGesture, range)];
+ }
+ 
+ - (CAFrameRateRange)highfps_frameRateRange {
+-    return GetCurrentFrameRateRange();
+-}
+-
+-@end
+-
+-#pragma mark - UIWindow Pre-Emptive Touch-Down Event Interception
+-
+-@interface UIWindow (HighFPS)
+-@end
+-
+-@implementation UIWindow (HighFPS)
+-
+-- (void)highfps_sendEvent:(UIEvent *)event {
+-    if (event.type == UIEventTypeTouches) {
+-        NSSet *touches = [event allTouches];
+-        for (UITouch *touch in touches) {
+-            if (touch.phase == UITouchPhaseBegan) {
+-                // Way 2: Pre-emptive 120Hz trigger the microsecond skin touches glass
+-                s_isInteracting = YES;
+-                s_lastMovementTime = CACurrentMediaTime();
+-                break;
+-            } else if (touch.phase == UITouchPhaseMoved) {
+-                s_isInteracting = YES;
+-                s_lastMovementTime = CACurrentMediaTime();
+-                break;
+-            } else if (touch.phase == UITouchPhaseEnded || touch.phase == UITouchPhaseCancelled) {
+-                s_isInteracting = NO;
+-                s_lastMovementTime = CACurrentMediaTime();
+-            }
+-        }
+-    }
+-    [self highfps_sendEvent:event];
+-}
+-
+-@end
+-
+-#pragma mark - UIScreen Hooks
+-
+-@interface UIScreen (HighFPS)
+-@end
+-
+-@implementation UIScreen (HighFPS)
+-
+-- (NSInteger)highfps_maximumFramesPerSecond {
+-    NSInteger orig = [self highfps_maximumFramesPerSecond];
+-    return (orig > FPS_HIGH_INT) ? orig : FPS_HIGH_INT;
+-}
+-
+-- (CFTimeInterval)highfps_minimumFrameDuration {
+-    return (1.0 / FPS_HIGH);
++    return MapRange(SrcGesture, [self highfps_frameRateRange]);
+ }
+ 
+ @end
+@@ -626,15 +252,12 @@ static void SwizzleClassMethod(Class cls, SEL origSEL, SEL swizzledSEL) {
+ 
+ - (void)highfps_setPreferredFrameRateRange:(CAFrameRateRange)range {
+     @try {
+-        [self highfps_setPreferredFrameRateRange:GetCurrentFrameRateRange()];
++        [self highfps_setPreferredFrameRateRange:MapRange(SrcAnim, range)];
+     } @catch (NSException *e) {
++        // Read-only (already attached) animations throw; leave them as they are.
+     }
+ }
+ 
+-- (CAFrameRateRange)highfps_preferredFrameRateRange {
+-    return GetCurrentFrameRateRange();
+-}
+-
+ @end
+ 
+ #pragma mark - CALayer Hooks
+@@ -645,20 +268,26 @@ static void SwizzleClassMethod(Class cls, SEL origSEL, SEL swizzledSEL) {
+ @implementation CALayer (HighFPS)
+ 
+ - (void)highfps_addAnimation:(CAAnimation *)anim forKey:(NSString *)key {
++    // The layer copies the animation, so its rate must be fixed before it is added.
+     if (anim && [anim respondsToSelector:@selector(setPreferredFrameRateRange:)]) {
+-        @try {
+-            anim.preferredFrameRateRange = GetCurrentFrameRateRange();
+-            [self highfps_addAnimation:anim forKey:key];
+-            return;
+-        } @catch (NSException *exception) {
++        CAFrameRateRange current = anim.preferredFrameRateRange;
++        CAFrameRateRange mapped = MapRange(SrcAnim, current);
++        if (!RangeEqual(current, mapped)) {
+             @try {
+-                CAAnimation *mutableAnim = [anim copy];
+-                if (mutableAnim && [mutableAnim respondsToSelector:@selector(setPreferredFrameRateRange:)]) {
+-                    mutableAnim.preferredFrameRateRange = GetCurrentFrameRateRange();
+-                    [self highfps_addAnimation:mutableAnim forKey:key];
+-                    return;
++                anim.preferredFrameRateRange = mapped;
++                [self highfps_addAnimation:anim forKey:key];
++                return;
++            } @catch (NSException *exception) {
++                // Read-only animation (e.g. Spotify, LiveContainer): retry on a mutable copy.
++                @try {
++                    CAAnimation *mutableAnim = [anim copy];
++                    if (mutableAnim) {
++                        mutableAnim.preferredFrameRateRange = mapped;
++                        [self highfps_addAnimation:mutableAnim forKey:key];
++                        return;
++                    }
++                } @catch (NSException *copyEx) {
+                 }
+-            } @catch (NSException *copyEx) {
+             }
+         }
+     }
+@@ -667,30 +296,13 @@ static void SwizzleClassMethod(Class cls, SEL origSEL, SEL swizzledSEL) {
+ 
+ - (void)highfps_setFrameRateRange:(CAFrameRateRange)range {
+     @try {
+-        [self highfps_setFrameRateRange:GetCurrentFrameRateRange()];
++        [self highfps_setFrameRateRange:NoEightyRange(range)];
+     } @catch (NSException *e) {
+     }
+ }
+ 
+ - (CAFrameRateRange)highfps_frameRateRange {
+-    return GetCurrentFrameRateRange();
+-}
+-
+-@end
+-
+-#pragma mark - CAMetalLayer Hooks
+-
+-@interface CAMetalLayer (HighFPS)
+-@end
+-
+-@implementation CAMetalLayer (HighFPS)
+-
+-- (NSUInteger)highfps_maximumDrawableCount {
+-    return 3;
+-}
+-
+-- (void)highfps_setMaximumDrawableCount:(NSUInteger)count {
+-    [self highfps_setMaximumDrawableCount:3];
++    return NoEightyRange([self highfps_frameRateRange]);
+ }
+ 
+ @end
+@@ -702,6 +314,7 @@ static void SwizzleClassMethod(Class cls, SEL origSEL, SEL swizzledSEL) {
+ 
+ @implementation NSBundle (HighFPS)
+ 
++// Without this key iOS caps app animations at 60Hz, so 120 could never be granted.
+ - (id)highfps_objectForInfoDictionaryKey:(NSString *)key {
+     if ([key isEqualToString:@"CADisableMinimumFrameDurationOnPhone"] ||
+         [key isEqualToString:@"CADisableMinimumFrameDuration"]) {
+@@ -717,14 +330,14 @@ static void SwizzleClassMethod(Class cls, SEL origSEL, SEL swizzledSEL) {
+ static void (*orig_presentAfterMinimumDuration)(id self, SEL _cmd, CFTimeInterval duration);
+ static void highfps_presentAfterMinimumDuration(id self, SEL _cmd, CFTimeInterval duration) {
+     if (orig_presentAfterMinimumDuration) {
+-        orig_presentAfterMinimumDuration(self, _cmd, 1.0 / FPS_HIGH);
++        orig_presentAfterMinimumDuration(self, _cmd, NoEightyDuration(duration));
+     }
+ }
+ 
+ static void (*orig_presentDrawable_afterMinimumDuration)(id self, SEL _cmd, id drawable, CFTimeInterval duration);
+ static void highfps_presentDrawable_afterMinimumDuration(id self, SEL _cmd, id drawable, CFTimeInterval duration) {
+     if (orig_presentDrawable_afterMinimumDuration) {
+-        orig_presentDrawable_afterMinimumDuration(self, _cmd, drawable, 1.0 / FPS_HIGH);
++        orig_presentDrawable_afterMinimumDuration(self, _cmd, drawable, NoEightyDuration(duration));
+     }
+ }
+ 
+@@ -732,97 +345,41 @@ static void highfps_presentDrawable_afterMinimumDuration(id self, SEL _cmd, id d
+ 
+ static void InitSwizzling(void) {
+     @try {
++        SEL setRangeSEL = sel_registerName("_setFrameRateRange:");
++        SEL getRangeSEL = sel_registerName("_frameRateRange");
++
+ #if TARGET_OS_IOS
+         // 1. CADisplayLink
+         Class dlClass = [CADisplayLink class];
+         if (dlClass) {
+-            Method mCreate = class_getClassMethod(dlClass, @selector(displayLinkWithTarget:selector:));
+-            if (mCreate) {
+-                SwizzleClassMethod(dlClass, @selector(displayLinkWithTarget:selector:), @selector(highfps_displayLinkWithTarget:selector:));
+-            }
+-            if (class_getInstanceMethod(dlClass, @selector(addToRunLoop:forMode:))) {
+-                SwizzleInstanceMethod(dlClass, @selector(addToRunLoop:forMode:), @selector(highfps_addToRunLoop:forMode:));
+-            }
+-            if (class_getInstanceMethod(dlClass, @selector(setPreferredFrameRateRange:))) {
+-                SwizzleInstanceMethod(dlClass, @selector(setPreferredFrameRateRange:), @selector(highfps_setPreferredFrameRateRange:));
+-                SwizzleInstanceMethod(dlClass, @selector(preferredFrameRateRange), @selector(highfps_preferredFrameRateRange));
+-            }
+-            if (class_getInstanceMethod(dlClass, @selector(setPreferredFramesPerSecond:))) {
+-                SwizzleInstanceMethod(dlClass, @selector(setPreferredFramesPerSecond:), @selector(highfps_setPreferredFramesPerSecond:));
+-                SwizzleInstanceMethod(dlClass, @selector(preferredFramesPerSecond), @selector(highfps_preferredFramesPerSecond));
+-            }
+-            if (class_getInstanceMethod(dlClass, @selector(setFrameInterval:))) {
+-                SwizzleInstanceMethod(dlClass, @selector(setFrameInterval:), @selector(highfps_setFrameInterval:));
+-                SwizzleInstanceMethod(dlClass, @selector(frameInterval), @selector(highfps_frameInterval));
+-            }
+-        }
+-
+-        // 2. UIScrollView (Content offset & internal frame rate range)
+-        Class svClass = [UIScrollView class];
+-        if (svClass) {
+-            if (class_getInstanceMethod(svClass, @selector(setContentOffset:))) {
+-                SwizzleInstanceMethod(svClass, @selector(setContentOffset:), @selector(highfps_setContentOffset:));
+-            }
+-            SEL setRangeSEL = sel_registerName("_setFrameRateRange:");
+-            SEL getRangeSEL = sel_registerName("_frameRateRange");
+-            if (class_getInstanceMethod(svClass, setRangeSEL)) {
+-                SwizzleInstanceMethod(svClass, setRangeSEL, @selector(highfps_setFrameRateRange:));
+-            }
+-            if (class_getInstanceMethod(svClass, getRangeSEL)) {
+-                SwizzleInstanceMethod(svClass, getRangeSEL, @selector(highfps_frameRateRange));
+-            }
++            SwizzleInstanceMethod(dlClass, @selector(addToRunLoop:forMode:), @selector(highfps_addToRunLoop:forMode:));
++            SwizzleInstanceMethod(dlClass, @selector(setPreferredFrameRateRange:), @selector(highfps_setPreferredFrameRateRange:));
++            SwizzleInstanceMethod(dlClass, @selector(setPreferredFramesPerSecond:), @selector(highfps_setPreferredFramesPerSecond:));
+         }
+ 
+-        // 3. UIGestureRecognizer
+-        Class grClass = [UIGestureRecognizer class];
+-        if (grClass) {
+-            SEL setRangeSEL = sel_registerName("_setFrameRateRange:");
+-            SEL getRangeSEL = sel_registerName("_frameRateRange");
+-            if (class_getInstanceMethod(grClass, setRangeSEL)) {
+-                SwizzleInstanceMethod(grClass, setRangeSEL, @selector(highfps_setFrameRateRange:));
++        // 2. UIScrollView / UIGestureRecognizer private frame-rate requests
++        Class uikitClasses[] = { [UIScrollView class], [UIGestureRecognizer class] };
++        for (size_t i = 0; i < sizeof(uikitClasses) / sizeof(uikitClasses[0]); i++) {
++            Class cls = uikitClasses[i];
++            if (class_getInstanceMethod(cls, setRangeSEL)) {
++                SwizzleInstanceMethod(cls, setRangeSEL, @selector(highfps_setFrameRateRange:));
+             }
+-            if (class_getInstanceMethod(grClass, getRangeSEL)) {
+-                SwizzleInstanceMethod(grClass, getRangeSEL, @selector(highfps_frameRateRange));
+-            }
+-        }
+-
+-        // 4. UIWindow (Touch events)
+-        Class winClass = [UIWindow class];
+-        if (winClass) {
+-            if (class_getInstanceMethod(winClass, @selector(sendEvent:))) {
+-                SwizzleInstanceMethod(winClass, @selector(sendEvent:), @selector(highfps_sendEvent:));
+-            }
+-        }
+-
+-        // 5. UIScreen
+-        Class screenClass = [UIScreen class];
+-        if (screenClass) {
+-            if (class_getInstanceMethod(screenClass, @selector(maximumFramesPerSecond))) {
+-                SwizzleInstanceMethod(screenClass, @selector(maximumFramesPerSecond), @selector(highfps_maximumFramesPerSecond));
+-            }
+-            if (class_getInstanceMethod(screenClass, @selector(minimumFrameDuration))) {
+-                SwizzleInstanceMethod(screenClass, @selector(minimumFrameDuration), @selector(highfps_minimumFrameDuration));
++            if (class_getInstanceMethod(cls, getRangeSEL)) {
++                SwizzleInstanceMethod(cls, getRangeSEL, @selector(highfps_frameRateRange));
+             }
+         }
+ #endif
+ 
+-        // 6. CAAnimation
++        // 3. CAAnimation
+         Class animClass = [CAAnimation class];
+         if (animClass) {
+-            if (class_getInstanceMethod(animClass, @selector(setPreferredFrameRateRange:))) {
+-                SwizzleInstanceMethod(animClass, @selector(setPreferredFrameRateRange:), @selector(highfps_setPreferredFrameRateRange:));
+-                SwizzleInstanceMethod(animClass, @selector(preferredFrameRateRange), @selector(highfps_preferredFrameRateRange));
+-            }
++            SwizzleInstanceMethod(animClass, @selector(setPreferredFrameRateRange:), @selector(highfps_setPreferredFrameRateRange:));
+         }
+ 
+-        // 7. CALayer
++        // 4. CALayer
+         Class layerClass = [CALayer class];
+         if (layerClass) {
+-            if (class_getInstanceMethod(layerClass, @selector(addAnimation:forKey:))) {
+-                SwizzleInstanceMethod(layerClass, @selector(addAnimation:forKey:), @selector(highfps_addAnimation:forKey:));
+-            }
+-            SEL setRangeSEL = sel_registerName("_setFrameRateRange:");
+-            SEL getRangeSEL = sel_registerName("_frameRateRange");
++            SwizzleInstanceMethod(layerClass, @selector(addAnimation:forKey:), @selector(highfps_addAnimation:forKey:));
+             if (class_getInstanceMethod(layerClass, setRangeSEL)) {
+                 SwizzleInstanceMethod(layerClass, setRangeSEL, @selector(highfps_setFrameRateRange:));
+             }
+@@ -831,18 +388,7 @@ static void InitSwizzling(void) {
+             }
+         }
+ 
+-        // 8. CAMetalLayer
+-        Class metalLayerClass = objc_getClass("CAMetalLayer");
+-        if (metalLayerClass) {
+-            if (class_getInstanceMethod(metalLayerClass, @selector(maximumDrawableCount))) {
+-                SwizzleInstanceMethod(metalLayerClass, @selector(maximumDrawableCount), @selector(highfps_maximumDrawableCount));
+-            }
+-            if (class_getInstanceMethod(metalLayerClass, @selector(setMaximumDrawableCount:))) {
+-                SwizzleInstanceMethod(metalLayerClass, @selector(setMaximumDrawableCount:), @selector(highfps_setMaximumDrawableCount:));
+-            }
+-        }
+-
+-        // 9. Metal Presentation Functions
++        // 5. Metal presentation
+         Class metalDrawableClass = objc_getClass("CAMetalDrawable");
+         if (metalDrawableClass) {
+             Method m = class_getInstanceMethod(metalDrawableClass, @selector(presentAfterMinimumDuration:));
+@@ -861,13 +407,8 @@ static void InitSwizzling(void) {
+             }
+         }
+ 
+-        // 10. NSBundle
+-        Class bundleClass = [NSBundle class];
+-        if (bundleClass) {
+-            if (class_getInstanceMethod(bundleClass, @selector(objectForInfoDictionaryKey:))) {
+-                SwizzleInstanceMethod(bundleClass, @selector(objectForInfoDictionaryKey:), @selector(highfps_objectForInfoDictionaryKey:));
+-            }
+-        }
++        // 6. NSBundle
++        SwizzleInstanceMethod([NSBundle class], @selector(objectForInfoDictionaryKey:), @selector(highfps_objectForInfoDictionaryKey:));
+     } @catch (NSException *e) {
+         NSLog(@"[CAHighFPS] Warning during InitSwizzling: %@", e);
+     }
+@@ -877,12 +418,7 @@ __attribute__((constructor))
+ static void CAHighFPS_Init(void) {
+     @autoreleasepool {
+         InitSwizzling();
+-
+-        dispatch_async(dispatch_get_main_queue(), ^{
+-            [[HighFPSDriver sharedInstance] start];
+-        });
+-
+-        NSLog(@"[CAHighFPS] Successfully loaded into %@ - Zero-stutter kinematic governor active (120Hz touch/scroll, 30FPS idle).", [NSBundle mainBundle].bundleIdentifier);
++        NSLog(@"[CAHighFPS] Loaded into %@ - stock refresh behaviour, 80Hz requests promoted to 120Hz.", [NSBundle mainBundle].bundleIdentifier);
+     }
+ }
+ 
+diff --git a/README.md b/README.md
+index 87d7abf..4652647 100644
+--- a/README.md
++++ b/README.md
+@@ -1,53 +1,32 @@
+-# CAHighFPS (Pixel-Style 120Hz/60Hz Refresh Rate Governor & HUD)
++# CAHighFPS (Stock ProMotion, No 80Hz)
+ 
+-Forces iOS applications (such as Instagram) to adopt **Google Pixel-style Smooth Display management**:
+-- **Active Scrolling & Touching**: Strictly forced to **120 FPS / 120 Hz** without dropping or fluctuating to 80Hz/90Hz, even during very fast, aggressive flings.
+-- **Still / Idle View**: Drops down to **60 FPS / 60 Hz** when content is static to save battery.
+-- **Completely Eliminates Intermediate 80Hz/90Hz Tiers**: Bypasses Apple's conservative power-saving downclocks during scroll deceleration.
+-- **Includes a 24px x 24px Draggable FPS Picker & Live HUD**: Displays the instantaneous refresh rate live as you scroll and allows tapping to lock between **Pixel Auto**, **Locked 120**, or **Locked 60**.
++Keeps Apple's own ProMotion refresh-rate behaviour in injected apps (such as Instagram), with one change: **whenever iOS could run content at 80Hz (or anything between 61 and 119Hz), it runs at 120Hz instead.**
+ 
+----
+-
+-## Google Pixel-Style Refresh Behavior
+-
+-| State | Target Refresh Rate | Behavior |
++| What the app/UIKit asks for | Stock iOS | With CAHighFPS |
+ |---|---|---|
+-| **Active Scroll / Swipe** | **120 Hz** | Strictly locked to `120/120/120` across `UIScrollView`, `UIGestureRecognizer`, and `CADisplayLink`. |
+-| **Scroll Deceleration (Ending)** | **120 Hz** | Smoothly glides to zero velocity without dropping to 80Hz/60Hz mid-deceleration. |
+-| **Still / Idle UI (Reading feed)** | **60 Hz** | Automatically scales down to 60Hz to conserve battery. |
+-| **Locked 120 (Manual)** | **120 Hz** | Tapping the HUD locks 120Hz constantly, even when idle. |
+-| **Locked 60 (Manual)** | **60 Hz** | Tapping the HUD locks 60Hz for maximum battery savings. |
++| Fast content: scrolling, UIKit animations, unconfigured display links (default = "display maximum") | 120Hz **or 80Hz**, system's choice | **120Hz** |
++| Content at 60Hz or below (60fps animations, 30fps video, 24fps) | Apple's choice | Apple's choice (capped at 60, never rounded up to 80) |
++| Static screen | Drops toward 10Hz | Unchanged (drops toward 10Hz) |
++| Low Power Mode, thermal limits, *Limit Frame Rate* accessibility setting | Capped by iOS | Still capped by iOS (cannot be overridden) |
+ 
+ ---
+ 
+-## 24px x 24px Draggable FPS Picker & Live HUD
++## How It Works
+ 
+-A tiny 24px x 24px circular badge floats over the UI:
+-- **Live Counter**: Continuously updates and displays the actual screen refresh rate in real-time as you scroll.
+-- **Visual Feedback**:
+-  - **Green Border**: Running at **120 Hz**.
+-  - **Orange Border**: Running at **60 Hz**.
+-  - **Blue Flash ("A")**: Switched to **Pixel Auto** mode.
+-- **Tap to Toggle Modes**:
+-  1. `Pixel Auto` (120Hz scroll / 60Hz idle)
+-  2. `Locked 120` (Always 120Hz)
+-  3. `Locked 60` (Always 60Hz)
+-- **Draggable**: Drag the 24x24 HUD with your finger anywhere on screen to place it wherever you prefer.
++Every frame-rate request the app makes passes through one rule (`NoEightyRange`, identical in `CAHighFPS.m` and `Tweak.x`):
+ 
+----
++- If the request may run above 60Hz (preferred rate, or maximum when no preferred is set, is above 60 or is the 0 "display maximum" default), it is pinned to `CAFrameRateRangeMake(120, 120, 120)`, so iOS has no 80Hz option left.
++- Otherwise the request is passed through unchanged, with its maximum capped at 60.
++
++Hooked request points:
+ 
+-## How It Eliminates the 80Hz / 90Hz Drops
++1. **`CADisplayLink`**: `setPreferredFrameRateRange:`, `setPreferredFramesPerSecond:`, and `addToRunLoop:forMode:` (for links the app never configured).
++2. **`UIScrollView` / `UIGestureRecognizer`**: private `_setFrameRateRange:` / `_frameRateRange` requests UIKit makes while scrolling.
++3. **`CAAnimation` / `CALayer`**: `setPreferredFrameRateRange:`, `addAnimation:forKey:` (applied before the layer copies the animation; read-only animations, as in Spotify and LiveContainer, are handled via a defensive copy), and private `_setFrameRateRange:` / `_frameRateRange`.
++4. **Metal**: `presentAfterMinimumDuration:` / `presentDrawable:afterMinimumDuration:` intervals shorter than a 60Hz frame become 1/120s; longer ones pass through.
++5. **Info.plist**: `CADisableMinimumFrameDurationOnPhone` reads as `YES` (without it iOS caps app animations at 60Hz), without modifying frozen bundle dictionaries.
+ 
+-1. **`UIScrollView` & `UIGestureRecognizer` Interception**:
+-   iOS dynamically lowers `_setFrameRateRange:` as scroll velocity drops. CAHighFPS intercepts this and clamps all scrolling updates to `CAFrameRateRangeMake(120, 120, 120)`.
+-2. **`CADisplayLink` Lifecycle Enforcement**:
+-   Overrides `+displayLinkWithTarget:selector:` and `-addToRunLoop:forMode:` so that all internal display links are created and registered with explicit 120Hz ranges.
+-3. **`CALayer addAnimation:forKey:` Interception**:
+-   Forces all UIKit deceleration, spring, and offset animations to 120Hz. Safely handles immutable and read-only action animations (such as those in Spotify and LiveContainer) via automatic defensive cloning.
+-4. **Metal Triple Buffering**:
+-   Forces `CAMetalLayer.maximumDrawableCount = 3` to prevent GPU frame pipeline hitches at 120Hz.
+-5. **Read-Only Info.plist Interception**:
+-   Guarantees `CADisableMinimumFrameDurationOnPhone` returns `@YES` without modifying frozen bundle dictionaries.
++There is no on-screen HUD: an app-side display link cannot see the real panel rate, and keeping one running would itself hold the screen at 120Hz. To verify behaviour, profile on a ProMotion device with Xcode Instruments (Core Animation FPS / Animation Hitches).
+ 
+ ---
+ 
+@@ -56,8 +35,25 @@ A tiny 24px x 24px circular badge floats over the UI:
+ The repository includes [`.github/workflows/build.yml`](.github/workflows/build.yml):
+ - Automatically triggers on every push to any branch.
+ - Runs runtime test suite (`tests/test_cahighfps.m`) to verify stability.
+-- Builds universal `arm64` + `arm64e` iOS dylib.
+-- Attaches **only `CAHighFPS.dylib`** directly to GitHub Releases.
++- Builds universal `arm64` + `arm64e` iOS dylibs: `CAHighFPS.dylib` (daily use) and `CAHighFPS-debug.dylib` (checking).
++- Uploads both as the workflow artifact on every push; on `main`/`master`/tags also attaches them to GitHub Releases.
++
++---
++
++## Checking It Works (no Mac needed)
++
++Inject `CAHighFPS-debug.dylib` instead of `CAHighFPS.dylib`. A small badge appears top-left (touches pass through it):
++
++```
++→120 scroll:12 gest:3 anim:340 link:2 | ≤60 kept:5
++last: scroll 80-120/120 → 120-120/120
++```
++
++- **`scroll` rising while you scroll the feed** = UIKit's scroll requests go through the tweak and anything that could have been 80Hz is being pinned to 120. This is the main check.
++- **`scroll` staying at 0 while scrolling** = Instagram's scrolling doesn't use the hooked path, so 80Hz drops may remain. Please report it.
++- `last` shows the most recent request that was changed: what was asked for → what was sent to iOS.
++
++The badge shows that the requests were changed, not the panel's actual refresh rate (no public iOS API reports that). Switch back to `CAHighFPS.dylib` for daily use.
+ 
+ ---
+ 
+diff --git a/Tweak.x b/Tweak.x
+index c953ed7..150e0a0 100644
+--- a/Tweak.x
++++ b/Tweak.x
+@@ -22,440 +22,81 @@ static inline CAFrameRateRange CAFrameRateRangeMake(float minimum, float maximum
+ #endif
+ 
+ #define FPS_HIGH 120.0f
+-#define FPS_LOW 30.0f
+-#define FPS_HIGH_INT 120
+-#define FPS_LOW_INT 30
+-
+-typedef NS_ENUM(NSInteger, FPSModeTheos) {
+-    FPSModeTheosAuto = 0,    // Dynamic 120Hz active / 30FPS idle
+-    FPSModeTheosLock120 = 1  // Force 120Hz constant
+-};
+-
+-typedef NS_ENUM(NSInteger, GovernorStateTheos) {
+-    GovernorStateTheosIdle = 0,   // 30FPS Deep Sleep
+-    GovernorStateTheosActive = 1  // 120Hz Active Motion
+-};
+-
+-static FPSModeTheos s_theosMode = FPSModeTheosAuto;
+-static GovernorStateTheos s_theosCurrentState = GovernorStateTheosIdle;
+-static CFTimeInterval s_theosLastMovementTime = 0.0;
+-static BOOL s_theosIsInteracting = NO;
+-
+-#pragma mark - Zero-Stutter Kinematic Refresh Governor (Theos)
+-
+-static inline BOOL IsTheosMotionActive(void) {
+-    if (s_theosMode == FPSModeTheosLock120) return YES;
+-    if (s_theosIsInteracting) return YES;
+-    CFTimeInterval now = CACurrentMediaTime();
+-    // 1000ms (1.0s) settling delay before dropping from 120fps to 30fps
+-    return (now - s_theosLastMovementTime) < 1.0;
+-}
+-
+-static inline float GetTheosTargetFPS(void) {
+-    if (s_theosMode == FPSModeTheosLock120) {
+-        s_theosCurrentState = GovernorStateTheosActive;
+-        return FPS_HIGH;
+-    }
+-    if (IsTheosMotionActive()) {
+-        s_theosCurrentState = GovernorStateTheosActive;
+-        return FPS_HIGH;
+-    } else {
+-        s_theosCurrentState = GovernorStateTheosIdle;
+-        return FPS_LOW;
+-    }
+-}
+-
+-static inline CAFrameRateRange GetTheosRange(void) {
+-    float fps = GetTheosTargetFPS();
+-    return CAFrameRateRangeMake(fps, fps, fps);
+-}
++#define FPS_STOCK_MAX 60.0f   // at or below this, Apple's own choice is kept
+ 
+-@interface CAMetalLayer (Private)
+-@property (assign) CGFloat drawableTimeoutSeconds;
+-@end
+-
+-#pragma mark - Real-Time Live Tracker HUD Modal (Rich Debug Display Theos)
+-
+-@interface FPSOverlayWindowTheos : UIWindow
+-@property (nonatomic, strong) UILabel *fpsLabel;
+-@property (nonatomic, strong) UILabel *stateLabel;
+-@property (nonatomic, strong) UILabel *detailLabel;
+-@property (nonatomic, strong) UIView *separatorLine;
+-@property (nonatomic, strong) UIPanGestureRecognizer *panGesture;
+-@property (nonatomic, strong) UITapGestureRecognizer *tapGesture;
+-@property (nonatomic, assign) CFTimeInterval lastFlashTime;
+-+ (instancetype)sharedInstance;
+-- (void)updateDebugWithFPS:(int)fps durationMs:(double)ms state:(GovernorStateTheos)state;
+-- (void)ensureSceneAttachment;
+-@end
+-
+-@implementation FPSOverlayWindowTheos
+-
+-+ (instancetype)sharedInstance {
+-    static FPSOverlayWindowTheos *overlay = nil;
+-    static dispatch_once_t onceToken;
+-    dispatch_once(&onceToken, ^{
+-        overlay = [[FPSOverlayWindowTheos alloc] init];
+-    });
+-    return overlay;
+-}
+-
+-- (BOOL)canBecomeKeyWindow {
+-    return NO;
+-}
+-
+-- (void)ensureSceneAttachment {
+-    if (@available(iOS 13.0, *)) {
+-        UIWindowScene *currentScene = self.windowScene;
+-        if (!currentScene || currentScene.activationState != UISceneActivationStateForegroundActive) {
+-            for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+-                if ([scene isKindOfClass:[UIWindowScene class]] &&
+-                    scene.activationState == UISceneActivationStateForegroundActive) {
+-                    self.windowScene = (UIWindowScene *)scene;
+-                    break;
+-                }
+-            }
+-        }
+-    }
+-    if (self.hidden) {
+-        self.hidden = NO;
+-    }
+-}
++#pragma mark - Stock-Except-80 Rule (keep identical to CAHighFPS.m)
+ 
+-- (instancetype)init {
+-    CGRect frame = CGRectMake(16, 60, 144, 36);
+-    self = [super initWithFrame:frame];
+-    if (self) {
+-        self.windowLevel = UIWindowLevelAlert + 1000.0f;
+-        self.backgroundColor = [UIColor colorWithWhite:0.04f alpha:0.92f];
+-        self.layer.cornerRadius = 8.0f;
+-        self.layer.borderWidth = 1.5f;
+-        self.layer.borderColor = [UIColor colorWithRed:0.0f green:0.9f blue:0.46f alpha:1.0f].CGColor;
+-        self.layer.masksToBounds = YES;
+-        self.clipsToBounds = YES;
+-
+-        _fpsLabel = [[UILabel alloc] initWithFrame:CGRectMake(6, 2, 92, 16)];
+-        _fpsLabel.textAlignment = NSTextAlignmentLeft;
+-        _fpsLabel.font = [UIFont monospacedDigitSystemFontOfSize:8.5 weight:UIFontWeightBold];
+-        _fpsLabel.textColor = [UIColor whiteColor];
+-        _fpsLabel.text = @"120 FPS (8.3ms)";
+-        _fpsLabel.adjustsFontSizeToFitWidth = YES;
+-        _fpsLabel.minimumScaleFactor = 0.6;
+-        [self addSubview:_fpsLabel];
+-
+-        _stateLabel = [[UILabel alloc] initWithFrame:CGRectMake(100, 2, 38, 16)];
+-        _stateLabel.textAlignment = NSTextAlignmentRight;
+-        _stateLabel.font = [UIFont monospacedDigitSystemFontOfSize:8.5 weight:UIFontWeightBold];
+-        _stateLabel.textColor = [UIColor colorWithRed:0.0f green:0.9f blue:0.46f alpha:1.0f];
+-        _stateLabel.text = @"[ACT]";
+-        _stateLabel.adjustsFontSizeToFitWidth = YES;
+-        _stateLabel.minimumScaleFactor = 0.6;
+-        [self addSubview:_stateLabel];
+-
+-        _separatorLine = [[UIView alloc] initWithFrame:CGRectMake(4, 18, 136, 1)];
+-        _separatorLine.backgroundColor = [UIColor colorWithWhite:1.0f alpha:0.18f];
+-        [self addSubview:_separatorLine];
+-
+-        _detailLabel = [[UILabel alloc] initWithFrame:CGRectMake(6, 19, 132, 15)];
+-        _detailLabel.textAlignment = NSTextAlignmentLeft;
+-        _detailLabel.font = [UIFont monospacedDigitSystemFontOfSize:7.5 weight:UIFontWeightMedium];
+-        _detailLabel.textColor = [UIColor colorWithWhite:0.82f alpha:1.0f];
+-        _detailLabel.text = @"MODE:AUTO | TOUCH:1";
+-        _detailLabel.adjustsFontSizeToFitWidth = YES;
+-        _detailLabel.minimumScaleFactor = 0.5;
+-        [self addSubview:_detailLabel];
+-
+-        _panGesture = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
+-        [self addGestureRecognizer:_panGesture];
+-
+-        _tapGesture = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleTap:)];
+-        [self addGestureRecognizer:_tapGesture];
+-
+-        UIViewController *vc = [[UIViewController alloc] init];
+-        vc.view.backgroundColor = [UIColor clearColor];
+-        self.rootViewController = vc;
+-
+-        [self ensureSceneAttachment];
+-        [[NSNotificationCenter defaultCenter] addObserver:self
+-                                                 selector:@selector(ensureSceneAttachment)
+-                                                     name:UISceneDidActivateNotification
+-                                                   object:nil];
+-        [[NSNotificationCenter defaultCenter] addObserver:self
+-                                                 selector:@selector(ensureSceneAttachment)
+-                                                     name:UIWindowDidBecomeVisibleNotification
+-                                                   object:nil];
+-
+-        self.hidden = NO;
++// Stock iOS behaviour, except 80Hz: a request that may run above 60Hz is pinned to 120 so iOS
++// can't settle on 80; a request at or below 60Hz keeps Apple's choice, capped at 60 so it can't
++// be rounded up to 80. A 0 maximum/preferred means "display maximum", i.e. above 60.
++static inline CAFrameRateRange NoEightyRange(CAFrameRateRange r) {
++    float target = (r.preferred > 0.0f) ? r.preferred : r.maximum;
++    if (target <= 0.0f || target > FPS_STOCK_MAX) {
++        return CAFrameRateRangeMake(FPS_HIGH, FPS_HIGH, FPS_HIGH);
+     }
+-    return self;
++    float maximum = (r.maximum <= 0.0f || r.maximum > FPS_STOCK_MAX) ? FPS_STOCK_MAX : r.maximum;
++    float minimum = (r.minimum > maximum) ? maximum : r.minimum;
++    return CAFrameRateRangeMake(minimum, maximum, r.preferred);
+ }
+ 
+-- (void)handlePan:(UIPanGestureRecognizer *)pan {
+-    CGPoint translation = [pan translationInView:self];
+-    CGRect frame = self.frame;
+-    frame.origin.x += translation.x;
+-    frame.origin.y += translation.y;
+-
+-    CGRect screenBounds = [UIScreen mainScreen].bounds;
+-    CGFloat minX = 4.0f;
+-    CGFloat maxX = screenBounds.size.width - frame.size.width - 4.0f;
+-    CGFloat minY = 28.0f;
+-    CGFloat maxY = screenBounds.size.height - frame.size.height - 28.0f;
+-
+-    if (frame.origin.x < minX) frame.origin.x = minX;
+-    if (frame.origin.x > maxX) frame.origin.x = maxX;
+-    if (frame.origin.y < minY) frame.origin.y = minY;
+-    if (frame.origin.y > maxY) frame.origin.y = maxY;
+-
+-    self.frame = frame;
+-    [pan setTranslation:CGPointMake(0, 0) inView:self];
++static inline BOOL RangeEqual(CAFrameRateRange a, CAFrameRateRange b) {
++    return a.minimum == b.minimum && a.maximum == b.maximum && a.preferred == b.preferred;
+ }
+ 
+-- (void)handleTap:(UITapGestureRecognizer *)tap {
+-    s_theosMode = (s_theosMode + 1) % 2;
+-
+-    if (@available(iOS 10.0, *)) {
+-        UIImpactFeedbackGenerator *haptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+-        [haptic impactOccurred];
+-    }
+-
+-    _lastFlashTime = CACurrentMediaTime();
+-    if (s_theosMode == FPSModeTheosLock120) {
+-        self.fpsLabel.text = @"MODE: LOCK 120";
+-        self.stateLabel.text = @"[LCK]";
+-        UIColor *purpleColor = [UIColor colorWithRed:0.88f green:0.25f blue:0.98f alpha:1.0f];
+-        self.stateLabel.textColor = purpleColor;
+-        self.layer.borderColor = purpleColor.CGColor;
+-        self.detailLabel.text = @"LOCKED TO CONSTANT 120Hz";
+-        self.detailLabel.textColor = purpleColor;
+-    } else {
+-        self.fpsLabel.text = @"MODE: AUTO DYNAMIC";
+-        self.stateLabel.text = (s_theosCurrentState == GovernorStateTheosActive) ? @"[ACT]" : @"[IDL]";
+-        UIColor *blueColor = [UIColor colorWithRed:0.0f green:0.75f blue:1.0f alpha:1.0f];
+-        self.stateLabel.textColor = blueColor;
+-        self.layer.borderColor = blueColor.CGColor;
+-        self.detailLabel.text = @"120Hz MOTION ↔ 30FPS SLEEP";
+-        self.detailLabel.textColor = blueColor;
+-    }
+-}
+-
+-- (void)updateDebugWithFPS:(int)fps durationMs:(double)ms state:(GovernorStateTheos)state {
+-    [self ensureSceneAttachment];
+-
+-    if (CACurrentMediaTime() - _lastFlashTime < 0.5) return;
+-
+-    CFTimeInterval now = CACurrentMediaTime();
+-    self.fpsLabel.text = [NSString stringWithFormat:@"%d FPS (%.1fms)", fps, ms];
+-
+-    if (s_theosMode == FPSModeTheosLock120) {
+-        self.stateLabel.text = @"[LCK]";
+-        UIColor *purpleColor = [UIColor colorWithRed:0.88f green:0.25f blue:0.98f alpha:1.0f];
+-        self.stateLabel.textColor = purpleColor;
+-        self.layer.borderColor = purpleColor.CGColor;
+-        self.detailLabel.text = @"MODE:LOCK120 | CONSTANT 120";
+-        self.detailLabel.textColor = purpleColor;
+-    } else if (state == GovernorStateTheosActive) {
+-        UIColor *greenColor = [UIColor colorWithRed:0.0f green:0.9f blue:0.46f alpha:1.0f];
+-        self.stateLabel.text = @"[ACT]";
+-        self.stateLabel.textColor = greenColor;
+-        self.layer.borderColor = greenColor.CGColor;
+-
+-        if (s_theosIsInteracting) {
+-            self.detailLabel.text = @"MODE:AUTO | TOUCH CONTACT (120Hz)";
+-        } else {
+-            double remaining = (1.0 - (now - s_theosLastMovementTime)) * 1000.0;
+-            if (remaining < 0) remaining = 0;
+-            self.detailLabel.text = [NSString stringWithFormat:@"MODE:AUTO | SETTLING (%.0fms)", remaining];
+-        }
+-        self.detailLabel.textColor = [UIColor colorWithWhite:0.85f alpha:1.0f];
+-    } else {
+-        UIColor *blueColor = [UIColor colorWithRed:0.0f green:0.75f blue:1.0f alpha:1.0f];
+-        self.stateLabel.text = @"[IDL]";
+-        self.stateLabel.textColor = blueColor;
+-        self.layer.borderColor = blueColor.CGColor;
+-
+-        double idleSeconds = now - s_theosLastMovementTime;
+-        self.detailLabel.text = [NSString stringWithFormat:@"MODE:AUTO | 30FPS SLEEP (IDLE %.1fs)", idleSeconds];
+-        self.detailLabel.textColor = blueColor;
+-    }
+-}
+-
+-@end
+-
+-#pragma mark - Heartbeat DisplayLink Driver (Theos)
+-
+-@interface HighFPSDriverTheos : NSObject
+-@property (nonatomic, strong) CADisplayLink *displayLink;
+-@property (nonatomic, assign) CFTimeInterval lastHUDTime;
+-+ (instancetype)sharedInstance;
+-- (void)start;
+-- (void)resume;
+-- (void)pause;
+-@end
+-
+-@implementation HighFPSDriverTheos
+-
+-+ (instancetype)sharedInstance {
+-    static HighFPSDriverTheos *driver = nil;
+-    static dispatch_once_t onceToken;
+-    dispatch_once(&onceToken, ^{
+-        driver = [[HighFPSDriverTheos alloc] init];
+-    });
+-    return driver;
+-}
+-
+-- (instancetype)init {
+-    self = [super init];
+-    if (self) {
+-        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+-        [nc addObserver:self selector:@selector(start) name:UIApplicationDidFinishLaunchingNotification object:nil];
+-        [nc addObserver:self selector:@selector(resume) name:UIApplicationDidBecomeActiveNotification object:nil];
+-        [nc addObserver:self selector:@selector(pause) name:UIApplicationWillResignActiveNotification object:nil];
+-        [nc addObserver:self selector:@selector(pause) name:UIApplicationDidEnterBackgroundNotification object:nil];
+-    }
+-    return self;
+-}
+-
+-- (void)onDisplayLinkTick:(CADisplayLink *)link {
+-    if (@available(iOS 15.0, *)) {
+-        link.preferredFrameRateRange = GetTheosRange();
+-    }
+-    CFTimeInterval now = CACurrentMediaTime();
+-    if (now - _lastHUDTime >= 0.05) {
+-        _lastHUDTime = now;
+-        CFTimeInterval duration = link.targetTimestamp - link.timestamp;
+-        double ms = (duration > 0.0001) ? (duration * 1000.0) : 8.33;
+-        int currentFPS = (duration > 0.001) ? (int)lround(1.0 / duration) : 120;
+-        [[FPSOverlayWindowTheos sharedInstance] updateDebugWithFPS:currentFPS durationMs:ms state:s_theosCurrentState];
+-    }
+-}
+-
+-- (void)start {
+-    if (![NSThread isMainThread]) {
+-        dispatch_async(dispatch_get_main_queue(), ^{
+-            [self start];
+-        });
+-        return;
+-    }
+-    [FPSOverlayWindowTheos sharedInstance];
+-    if (self.displayLink) {
+-        self.displayLink.paused = NO;
+-        return;
+-    }
+-    self.displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onDisplayLinkTick:)];
+-    if (@available(iOS 15.0, *)) {
+-        self.displayLink.preferredFrameRateRange = GetTheosRange();
+-    }
+-    if ([self.displayLink respondsToSelector:@selector(setPreferredFramesPerSecond:)]) {
+-        self.displayLink.preferredFramesPerSecond = FPS_HIGH_INT;
+-    }
+-    if ([self.displayLink respondsToSelector:@selector(setFrameInterval:)]) {
+-        self.displayLink.frameInterval = 1;
+-    }
+-    [self.displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+-}
+-
+-- (void)resume {
+-    if (![NSThread isMainThread]) {
+-        dispatch_async(dispatch_get_main_queue(), ^{
+-            [self resume];
+-        });
+-        return;
+-    }
+-    if (self.displayLink) {
+-        self.displayLink.paused = NO;
+-    } else {
+-        [self start];
+-    }
++// Legacy fps API: 0 means "display maximum".
++static inline NSInteger NoEightyFPS(NSInteger fps) {
++    return (fps <= 0 || fps > (NSInteger)FPS_STOCK_MAX) ? (NSInteger)FPS_HIGH : fps;
+ }
+ 
+-- (void)pause {
+-    if (![NSThread isMainThread]) {
+-        dispatch_async(dispatch_get_main_queue(), ^{
+-            [self pause];
+-        });
+-        return;
+-    }
+-    if (self.displayLink) {
+-        self.displayLink.paused = YES;
+-    }
++// Metal: an interval shorter than a 60Hz frame asks for more than 60fps, so give it 120.
++static inline CFTimeInterval NoEightyDuration(CFTimeInterval duration) {
++    return (duration < (1.0 / FPS_STOCK_MAX) * 0.99) ? (1.0 / FPS_HIGH) : duration;
+ }
+ 
+-@end
++static __thread BOOL s_inSetFPS; // guards against CA's fps/range setters calling each other
+ 
+ #pragma mark - Hooks
+ 
+ %hook CADisplayLink
+ 
+-+ (CADisplayLink *)displayLinkWithTarget:(id)target selector:(SEL)sel {
+-    CADisplayLink *link = %orig(target, sel);
+-    if (link) {
+-        if (@available(iOS 15.0, *)) {
+-            link.preferredFrameRateRange = GetTheosRange();
+-        }
+-        if ([link respondsToSelector:@selector(setPreferredFramesPerSecond:)]) {
+-            link.preferredFramesPerSecond = (NSInteger)GetTheosTargetFPS();
+-        }
+-        if ([link respondsToSelector:@selector(setFrameInterval:)]) {
+-            link.frameInterval = 1;
+-        }
+-    }
+-    return link;
+-}
+-
+ - (void)addToRunLoop:(NSRunLoop *)runloop forMode:(NSRunLoopMode)mode {
+     if (@available(iOS 15.0, *)) {
+-        self.preferredFrameRateRange = GetTheosRange();
+-    }
+-    if ([self respondsToSelector:@selector(setPreferredFramesPerSecond:)]) {
+-        self.preferredFramesPerSecond = (NSInteger)GetTheosTargetFPS();
+-    }
+-    if ([self respondsToSelector:@selector(setFrameInterval:)]) {
+-        self.frameInterval = 1;
++        // A link the app never configured runs at "display maximum", where iOS may pick 80.
++        if (self.preferredFramesPerSecond == 0) {
++            self.preferredFrameRateRange = self.preferredFrameRateRange; // re-set through the hook below
++        }
+     }
+     %orig(runloop, mode);
+ }
+ 
+-- (void)setFrameInterval:(NSInteger)interval {
+-    %orig(1);
+-    if ([self respondsToSelector:@selector(setPreferredFramesPerSecond:)])
+-        self.preferredFramesPerSecond = (NSInteger)GetTheosTargetFPS();
+-}
+-
+-- (void)setPreferredFramesPerSecond:(NSInteger)fps {
+-    %orig((NSInteger)GetTheosTargetFPS());
+-}
+-
+-- (NSInteger)preferredFramesPerSecond {
+-    return (NSInteger)GetTheosTargetFPS();
+-}
+-
+ - (void)setPreferredFrameRateRange:(CAFrameRateRange)range {
+-    %orig(GetTheosRange());
++    %orig(NoEightyRange(range));
+ }
+ 
+-- (CAFrameRateRange)preferredFrameRateRange {
+-    return GetTheosRange();
++- (void)setPreferredFramesPerSecond:(NSInteger)fps {
++    NSInteger mapped = NoEightyFPS(fps);
++    %orig(mapped);
++    if (s_inSetFPS) return;
++    if (@available(iOS 15.0, *)) {
++        // fps alone leaves a range iOS may satisfy at 80; pin it too.
++        if (mapped == (NSInteger)FPS_HIGH) {
++            s_inSetFPS = YES;
++            self.preferredFrameRateRange = CAFrameRateRangeMake(FPS_HIGH, FPS_HIGH, FPS_HIGH);
++            s_inSetFPS = NO;
++        }
++    }
+ }
+ 
+ %end
+ 
+ %hook UIScrollView
+ 
+-- (void)setContentOffset:(CGPoint)contentOffset {
+-    if (self.isDragging || self.isDecelerating) {
+-        s_theosLastMovementTime = CACurrentMediaTime();
+-    }
+-    %orig(contentOffset);
+-}
+-
+ - (void)_setFrameRateRange:(CAFrameRateRange)range {
+-    s_theosLastMovementTime = CACurrentMediaTime();
+-    %orig(GetTheosRange());
++    %orig(NoEightyRange(range));
+ }
+ 
+ - (CAFrameRateRange)_frameRateRange {
+-    return GetTheosRange();
++    return NoEightyRange(%orig);
+ }
+ 
+ %end
+@@ -463,38 +104,11 @@ static inline CAFrameRateRange GetTheosRange(void) {
+ %hook UIGestureRecognizer
+ 
+ - (void)_setFrameRateRange:(CAFrameRateRange)range {
+-    s_theosLastMovementTime = CACurrentMediaTime();
+-    %orig(GetTheosRange());
++    %orig(NoEightyRange(range));
+ }
+ 
+ - (CAFrameRateRange)_frameRateRange {
+-    return GetTheosRange();
+-}
+-
+-%end
+-
+-%hook UIWindow
+-
+-- (void)sendEvent:(UIEvent *)event {
+-    if (event.type == UIEventTypeTouches) {
+-        NSSet *touches = [event allTouches];
+-        for (UITouch *touch in touches) {
+-            if (touch.phase == UITouchPhaseBegan) {
+-                // Way 2: Pre-emptive 120Hz trigger the microsecond skin touches glass
+-                s_theosIsInteracting = YES;
+-                s_theosLastMovementTime = CACurrentMediaTime();
+-                break;
+-            } else if (touch.phase == UITouchPhaseMoved) {
+-                s_theosIsInteracting = YES;
+-                s_theosLastMovementTime = CACurrentMediaTime();
+-                break;
+-            } else if (touch.phase == UITouchPhaseEnded || touch.phase == UITouchPhaseCancelled) {
+-                s_theosIsInteracting = NO;
+-                s_theosLastMovementTime = CACurrentMediaTime();
+-            }
+-        }
+-    }
+-    %orig(event);
++    return NoEightyRange(%orig);
+ }
+ 
+ %end
+@@ -503,34 +117,37 @@ static inline CAFrameRateRange GetTheosRange(void) {
+ 
+ - (void)setPreferredFrameRateRange:(CAFrameRateRange)range {
+     @try {
+-        %orig(GetTheosRange());
++        %orig(NoEightyRange(range));
+     } @catch (NSException *e) {
++        // Read-only (already attached) animations throw; leave them as they are.
+     }
+ }
+ 
+-- (CAFrameRateRange)preferredFrameRateRange {
+-    return GetTheosRange();
+-}
+-
+ %end
+ 
+ %hook CALayer
+ 
+ - (void)addAnimation:(CAAnimation *)anim forKey:(NSString *)key {
++    // The layer copies the animation, so its rate must be fixed before it is added.
+     if (anim && [anim respondsToSelector:@selector(setPreferredFrameRateRange:)]) {
+-        @try {
+-            anim.preferredFrameRateRange = GetTheosRange();
+-            %orig(anim, key);
+-            return;
+-        } @catch (NSException *exception) {
++        CAFrameRateRange current = anim.preferredFrameRateRange;
++        CAFrameRateRange mapped = NoEightyRange(current);
++        if (!RangeEqual(current, mapped)) {
+             @try {
+-                CAAnimation *mutableAnim = [anim copy];
+-                if (mutableAnim && [mutableAnim respondsToSelector:@selector(setPreferredFrameRateRange:)]) {
+-                    mutableAnim.preferredFrameRateRange = GetTheosRange();
+-                    %orig(mutableAnim, key);
+-                    return;
++                anim.preferredFrameRateRange = mapped;
++                %orig(anim, key);
++                return;
++            } @catch (NSException *exception) {
++                // Read-only animation (e.g. Spotify, LiveContainer): retry on a mutable copy.
++                @try {
++                    CAAnimation *mutableAnim = [anim copy];
++                    if (mutableAnim) {
++                        mutableAnim.preferredFrameRateRange = mapped;
++                        %orig(mutableAnim, key);
++                        return;
++                    }
++                } @catch (NSException *copyEx) {
+                 }
+-            } @catch (NSException *copyEx) {
+             }
+         }
+     }
+@@ -539,38 +156,13 @@ static inline CAFrameRateRange GetTheosRange(void) {
+ 
+ - (void)_setFrameRateRange:(CAFrameRateRange)range {
+     @try {
+-        %orig(GetTheosRange());
++        %orig(NoEightyRange(range));
+     } @catch (NSException *e) {
+     }
+ }
+ 
+ - (CAFrameRateRange)_frameRateRange {
+-    return GetTheosRange();
+-}
+-
+-%end
+-
+-%hook UIScreen
+-
+-- (NSInteger)maximumFramesPerSecond {
+-    NSInteger orig = %orig;
+-    return (orig > FPS_HIGH_INT) ? orig : FPS_HIGH_INT;
+-}
+-
+-- (CFTimeInterval)minimumFrameDuration {
+-    return (1.0 / FPS_HIGH);
+-}
+-
+-%end
+-
+-%hook CAMetalLayer
+-
+-- (NSUInteger)maximumDrawableCount {
+-    return 3;
+-}
+-
+-- (void)setMaximumDrawableCount:(NSUInteger)count {
+-    %orig(3);
++    return NoEightyRange(%orig);
+ }
+ 
+ %end
+@@ -578,7 +170,7 @@ static inline CAFrameRateRange GetTheosRange(void) {
+ %hook CAMetalDrawable
+ 
+ - (void)presentAfterMinimumDuration:(CFTimeInterval)duration {
+-    %orig(1.0 / FPS_HIGH);
++    %orig(NoEightyDuration(duration));
+ }
+ 
+ %end
+@@ -586,13 +178,14 @@ static inline CAFrameRateRange GetTheosRange(void) {
+ %hook MTLCommandBuffer
+ 
+ - (void)presentDrawable:(id)drawable afterMinimumDuration:(CFTimeInterval)minimumDuration {
+-    %orig(drawable, 1.0 / FPS_HIGH);
++    %orig(drawable, NoEightyDuration(minimumDuration));
+ }
+ 
+ %end
+ 
+ %hook NSBundle
+ 
++// Without this key iOS caps app animations at 60Hz, so 120 could never be granted.
+ - (id)objectForInfoDictionaryKey:(NSString *)key {
+     if ([key isEqualToString:@"CADisableMinimumFrameDurationOnPhone"] ||
+         [key isEqualToString:@"CADisableMinimumFrameDuration"]) {
+@@ -603,13 +196,4 @@ static inline CAFrameRateRange GetTheosRange(void) {
+ 
+ %end
+ 
+-#pragma mark - Constructor
+-
+-%ctor {
+-    %init;
+-    dispatch_async(dispatch_get_main_queue(), ^{
+-        [[HighFPSDriverTheos sharedInstance] start];
+-    });
+-}
+-
+ #pragma clang diagnostic pop
+diff --git a/tests/test_cahighfps.m b/tests/test_cahighfps.m
+index e0f904c..2a0cacb 100644
+--- a/tests/test_cahighfps.m
++++ b/tests/test_cahighfps.m
+@@ -1,7 +1,6 @@
+ #import <Foundation/Foundation.h>
+ #import <QuartzCore/QuartzCore.h>
+ #import <objc/runtime.h>
+-#import <objc/message.h>
+ #include <assert.h>
+ #include <stdio.h>
+ 
+@@ -21,14 +20,22 @@ static inline CAFrameRateRange CAFrameRateRangeMake(float minimum, float maximum
+ }
+ #endif
+ 
+-// Forward declarations from CAHighFPS
+-@interface HighFPSDriver : NSObject
+-+ (instancetype)sharedInstance;
+-- (void)start;
+-- (void)pause;
+-- (void)resume;
+-- (void)stop;
+-@end
++// Direct property calls (not KVC) so the swizzled ObjC setter is exercised exactly as app code would.
++static void SetRange(CAAnimation *anim, CAFrameRateRange r) {
++    anim.preferredFrameRateRange = r;
++}
++
++static CAFrameRateRange GetRange(CAAnimation *anim) {
++    return anim.preferredFrameRateRange;
++}
++
++static void AssertRange(CAFrameRateRange r, float min, float max, float pref, const char *what) {
++    if (r.minimum != min || r.maximum != max || r.preferred != pref) {
++        printf("  ✗ %s: got (%g, %g, %g), expected (%g, %g, %g)\n", what, r.minimum, r.maximum, r.preferred, min, max, pref);
++        assert(0);
++    }
++    printf("  ✓ %s -> (%g, %g, %g)\n", what, r.minimum, r.maximum, r.preferred);
++}
+ 
+ int main(int argc, const char * argv[]) {
+     @autoreleasepool {
+@@ -52,64 +59,47 @@ int main(int argc, const char * argv[]) {
+         printf("  ✓ [NSBundle infoDictionary] called successfully without crash (returned class: %s)\n",
+                dict ? object_getClassName(dict) : "nil");
+ 
+-        // TEST 2: CAAnimation Hook Verification
+-        printf("\n[Test 2] Testing CAAnimation Dynamic Rate Enforcement...\n");
+-        CABasicAnimation *anim = [CABasicAnimation animationWithKeyPath:@"opacity"];
+-        if ([anim respondsToSelector:@selector(setPreferredFrameRateRange:)]) {
+-            [anim setValue:[NSValue valueWithBytes:&(CAFrameRateRange){30.0f, 60.0f, 60.0f}
+-                                          objCType:@encode(CAFrameRateRange)]
+-                    forKey:@"preferredFrameRateRange"];
+-            
+-            CAFrameRateRange range = {0};
+-            [[anim valueForKey:@"preferredFrameRateRange"] getValue:&range];
+-            // Must not be 80 or 90
+-            assert(range.minimum == 120.0f || range.minimum == 30.0f);
+-            assert(range.maximum == range.minimum);
+-            assert(range.preferred == range.minimum);
+-            printf("  ✓ CAAnimation preferredFrameRateRange locked (no 80/90Hz allowed, strictly %gHz)\n", range.minimum);
+-        } else {
+-            printf("  - CAAnimation does not support preferredFrameRateRange on this OS SDK\n");
+-        }
++        CABasicAnimation *probe = [CABasicAnimation animationWithKeyPath:@"opacity"];
++        if ([probe respondsToSelector:@selector(setPreferredFrameRateRange:)]) {
++            // TEST 2: Stock-except-80 rule on CAAnimation requests
++            printf("\n[Test 2] Testing stock-except-80 rule on CAAnimation...\n");
++            CABasicAnimation *a = [CABasicAnimation animationWithKeyPath:@"opacity"];
+ 
+-        // TEST 3: CALayer Animation Interception
+-        printf("\n[Test 3] Testing CALayer addAnimation:forKey: Enforcement...\n");
+-        CALayer *testLayer = [[CALayer alloc] init];
+-        CABasicAnimation *scrollAnim = [CABasicAnimation animationWithKeyPath:@"bounds.origin"];
+-        [testLayer addAnimation:scrollAnim forKey:@"scrollDecel"];
+-        if ([scrollAnim respondsToSelector:@selector(preferredFrameRateRange)]) {
+-            CAFrameRateRange range = {0};
+-            [[scrollAnim valueForKey:@"preferredFrameRateRange"] getValue:&range];
+-            assert(range.minimum == 120.0f || range.minimum == 30.0f);
+-            printf("  ✓ CALayer addAnimation:forKey: successfully locks frame rate on added animations\n");
+-        }
++            SetRange(a, CAFrameRateRangeMake(30, 60, 60));
++            AssertRange(GetRange(a), 30, 60, 60, "60Hz request kept as Apple chose");
+ 
+-        // TEST 4: HighFPSDriver Lifecycle
+-        printf("\n[Test 4] Testing HighFPSDriver Lifecycle...\n");
+-        HighFPSDriver *driver = [HighFPSDriver sharedInstance];
+-        assert(driver != nil);
+-        [driver start];
+-        [driver pause];
+-        [driver resume];
+-        [driver stop];
+-        printf("  ✓ HighFPSDriver start/pause/resume/stop executed cleanly without crash\n");
+-
+-        // TEST 5: CAMetalLayer Triple Buffering
+-        printf("\n[Test 5] Testing CAMetalLayer Maximum Drawable Count...\n");
+-        Class metalClass = objc_getClass("CAMetalLayer");
+-        if (metalClass) {
+-            id metalLayer = [[metalClass alloc] init];
+-            if ([metalLayer respondsToSelector:@selector(maximumDrawableCount)]) {
+-                NSUInteger (*msgSendFunc)(id, SEL) = (NSUInteger (*)(id, SEL))objc_msgSend;
+-                NSUInteger count = msgSendFunc(metalLayer, @selector(maximumDrawableCount));
+-                assert(count == 3);
+-                printf("  ✓ CAMetalLayer maximumDrawableCount correctly returns 3 (triple buffering)\n");
+-            }
++            SetRange(a, CAFrameRateRangeMake(10, 30, 30));
++            AssertRange(GetRange(a), 10, 30, 30, "30Hz request kept as Apple chose");
++
++            SetRange(a, CAFrameRateRangeMake(10, 120, 60));
++            AssertRange(GetRange(a), 10, 60, 60, "60Hz-preferred request capped at 60 (no round-up to 80)");
++
++            SetRange(a, CAFrameRateRangeMake(80, 120, 120));
++            AssertRange(GetRange(a), 120, 120, 120, "80-120Hz request pinned to 120");
++
++            SetRange(a, CAFrameRateRangeMake(60, 120, 80));
++            AssertRange(GetRange(a), 120, 120, 120, "80Hz-preferred request pinned to 120");
++
++            SetRange(a, CAFrameRateRangeMake(0, 0, 0));
++            AssertRange(GetRange(a), 120, 120, 120, "default (display maximum) pinned to 120");
++
++            // TEST 3: CALayer addAnimation:forKey: applies the rule before the layer copies the animation
++            printf("\n[Test 3] Testing CALayer addAnimation:forKey: ...\n");
++            CALayer *layer = [[CALayer alloc] init];
++            CABasicAnimation *defaultAnim = [CABasicAnimation animationWithKeyPath:@"bounds.origin"];
++            [layer addAnimation:defaultAnim forKey:@"scrollDecel"];
++            AssertRange(GetRange(defaultAnim), 120, 120, 120, "unconfigured animation pinned to 120");
++
++            CABasicAnimation *slowAnim = [CABasicAnimation animationWithKeyPath:@"opacity"];
++            SetRange(slowAnim, CAFrameRateRangeMake(15, 30, 30));
++            [layer addAnimation:slowAnim forKey:@"slow"];
++            AssertRange(GetRange(slowAnim), 15, 30, 30, "30Hz animation left alone");
+         } else {
+-            printf("  - CAMetalLayer not present on this host environment\n");
++            printf("\n  - CAAnimation does not support preferredFrameRateRange on this host; Tests 2-3 skipped\n");
+         }
+ 
+-        // TEST 6: Read-Only CAAnimation Safety (Spotify / LiveContainer fix)
+-        printf("\n[Test 6] Testing Read-Only CAAnimation Safety (Spotify crash regression test)...\n");
++        // TEST 4: Read-Only CAAnimation Safety (Spotify / LiveContainer fix)
++        printf("\n[Test 4] Testing Read-Only CAAnimation Safety (Spotify crash regression test)...\n");
+         CALayer *sourceLayer = [[CALayer alloc] init];
+         CALayer *destLayer = [[CALayer alloc] init];
+         CABasicAnimation *baseAnim = [CABasicAnimation animationWithKeyPath:@"opacity"];
+@@ -126,9 +116,7 @@ int main(int argc, const char * argv[]) {
+ 
+             // Direct setter call on read-only animation must NOT crash
+             if ([attachedAnim respondsToSelector:@selector(setPreferredFrameRateRange:)]) {
+-                [attachedAnim setValue:[NSValue valueWithBytes:&(CAFrameRateRange){120.0f, 120.0f, 120.0f}
+-                                                      objCType:@encode(CAFrameRateRange)]
+-                                forKey:@"preferredFrameRateRange"];
++                SetRange(attachedAnim, CAFrameRateRangeMake(80, 120, 120));
+                 printf("  ✓ [CAAnimation setPreferredFrameRateRange:] on read-only animation caught safely\n");
+             }
+         } else {

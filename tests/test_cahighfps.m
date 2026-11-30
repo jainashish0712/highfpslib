@@ -1,7 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
-#import <objc/message.h>
 #include <assert.h>
 #include <stdio.h>
 
@@ -21,14 +20,22 @@ static inline CAFrameRateRange CAFrameRateRangeMake(float minimum, float maximum
 }
 #endif
 
-// Forward declarations from CAHighFPS
-@interface HighFPSDriver : NSObject
-+ (instancetype)sharedInstance;
-- (void)start;
-- (void)pause;
-- (void)resume;
-- (void)stop;
-@end
+// Direct property calls (not KVC) so the swizzled ObjC setter is exercised exactly as app code would.
+static void SetRange(CAAnimation *anim, CAFrameRateRange r) {
+    anim.preferredFrameRateRange = r;
+}
+
+static CAFrameRateRange GetRange(CAAnimation *anim) {
+    return anim.preferredFrameRateRange;
+}
+
+static void AssertRange(CAFrameRateRange r, float min, float max, float pref, const char *what) {
+    if (r.minimum != min || r.maximum != max || r.preferred != pref) {
+        printf("  ✗ %s: got (%g, %g, %g), expected (%g, %g, %g)\n", what, r.minimum, r.maximum, r.preferred, min, max, pref);
+        assert(0);
+    }
+    printf("  ✓ %s -> (%g, %g, %g)\n", what, r.minimum, r.maximum, r.preferred);
+}
 
 int main(int argc, const char * argv[]) {
     @autoreleasepool {
@@ -52,64 +59,47 @@ int main(int argc, const char * argv[]) {
         printf("  ✓ [NSBundle infoDictionary] called successfully without crash (returned class: %s)\n",
                dict ? object_getClassName(dict) : "nil");
 
-        // TEST 2: CAAnimation Hook Verification
-        printf("\n[Test 2] Testing CAAnimation Dynamic Rate Enforcement...\n");
-        CABasicAnimation *anim = [CABasicAnimation animationWithKeyPath:@"opacity"];
-        if ([anim respondsToSelector:@selector(setPreferredFrameRateRange:)]) {
-            [anim setValue:[NSValue valueWithBytes:&(CAFrameRateRange){30.0f, 60.0f, 60.0f}
-                                          objCType:@encode(CAFrameRateRange)]
-                    forKey:@"preferredFrameRateRange"];
-            
-            CAFrameRateRange range = {0};
-            [[anim valueForKey:@"preferredFrameRateRange"] getValue:&range];
-            // Must not be 80 or 90
-            assert(range.minimum == 120.0f || range.minimum == 30.0f);
-            assert(range.maximum == range.minimum);
-            assert(range.preferred == range.minimum);
-            printf("  ✓ CAAnimation preferredFrameRateRange locked (no 80/90Hz allowed, strictly %gHz)\n", range.minimum);
+        CABasicAnimation *probe = [CABasicAnimation animationWithKeyPath:@"opacity"];
+        if ([probe respondsToSelector:@selector(setPreferredFrameRateRange:)]) {
+            // TEST 2: Stock-except-80 rule on CAAnimation requests
+            printf("\n[Test 2] Testing stock-except-80 rule on CAAnimation...\n");
+            CABasicAnimation *a = [CABasicAnimation animationWithKeyPath:@"opacity"];
+
+            SetRange(a, CAFrameRateRangeMake(30, 60, 60));
+            AssertRange(GetRange(a), 30, 60, 60, "60Hz request kept as Apple chose");
+
+            SetRange(a, CAFrameRateRangeMake(10, 30, 30));
+            AssertRange(GetRange(a), 10, 30, 30, "30Hz request kept as Apple chose");
+
+            SetRange(a, CAFrameRateRangeMake(10, 120, 60));
+            AssertRange(GetRange(a), 10, 60, 60, "60Hz-preferred request capped at 60 (no round-up to 80)");
+
+            SetRange(a, CAFrameRateRangeMake(80, 120, 120));
+            AssertRange(GetRange(a), 120, 120, 120, "80-120Hz request pinned to 120");
+
+            SetRange(a, CAFrameRateRangeMake(60, 120, 80));
+            AssertRange(GetRange(a), 120, 120, 120, "80Hz-preferred request pinned to 120");
+
+            SetRange(a, CAFrameRateRangeMake(0, 0, 0));
+            AssertRange(GetRange(a), 120, 120, 120, "default (display maximum) pinned to 120");
+
+            // TEST 3: CALayer addAnimation:forKey: applies the rule before the layer copies the animation
+            printf("\n[Test 3] Testing CALayer addAnimation:forKey: ...\n");
+            CALayer *layer = [[CALayer alloc] init];
+            CABasicAnimation *defaultAnim = [CABasicAnimation animationWithKeyPath:@"bounds.origin"];
+            [layer addAnimation:defaultAnim forKey:@"scrollDecel"];
+            AssertRange(GetRange(defaultAnim), 120, 120, 120, "unconfigured animation pinned to 120");
+
+            CABasicAnimation *slowAnim = [CABasicAnimation animationWithKeyPath:@"opacity"];
+            SetRange(slowAnim, CAFrameRateRangeMake(15, 30, 30));
+            [layer addAnimation:slowAnim forKey:@"slow"];
+            AssertRange(GetRange(slowAnim), 15, 30, 30, "30Hz animation left alone");
         } else {
-            printf("  - CAAnimation does not support preferredFrameRateRange on this OS SDK\n");
+            printf("\n  - CAAnimation does not support preferredFrameRateRange on this host; Tests 2-3 skipped\n");
         }
 
-        // TEST 3: CALayer Animation Interception
-        printf("\n[Test 3] Testing CALayer addAnimation:forKey: Enforcement...\n");
-        CALayer *testLayer = [[CALayer alloc] init];
-        CABasicAnimation *scrollAnim = [CABasicAnimation animationWithKeyPath:@"bounds.origin"];
-        [testLayer addAnimation:scrollAnim forKey:@"scrollDecel"];
-        if ([scrollAnim respondsToSelector:@selector(preferredFrameRateRange)]) {
-            CAFrameRateRange range = {0};
-            [[scrollAnim valueForKey:@"preferredFrameRateRange"] getValue:&range];
-            assert(range.minimum == 120.0f || range.minimum == 30.0f);
-            printf("  ✓ CALayer addAnimation:forKey: successfully locks frame rate on added animations\n");
-        }
-
-        // TEST 4: HighFPSDriver Lifecycle
-        printf("\n[Test 4] Testing HighFPSDriver Lifecycle...\n");
-        HighFPSDriver *driver = [HighFPSDriver sharedInstance];
-        assert(driver != nil);
-        [driver start];
-        [driver pause];
-        [driver resume];
-        [driver stop];
-        printf("  ✓ HighFPSDriver start/pause/resume/stop executed cleanly without crash\n");
-
-        // TEST 5: CAMetalLayer Triple Buffering
-        printf("\n[Test 5] Testing CAMetalLayer Maximum Drawable Count...\n");
-        Class metalClass = objc_getClass("CAMetalLayer");
-        if (metalClass) {
-            id metalLayer = [[metalClass alloc] init];
-            if ([metalLayer respondsToSelector:@selector(maximumDrawableCount)]) {
-                NSUInteger (*msgSendFunc)(id, SEL) = (NSUInteger (*)(id, SEL))objc_msgSend;
-                NSUInteger count = msgSendFunc(metalLayer, @selector(maximumDrawableCount));
-                assert(count == 3);
-                printf("  ✓ CAMetalLayer maximumDrawableCount correctly returns 3 (triple buffering)\n");
-            }
-        } else {
-            printf("  - CAMetalLayer not present on this host environment\n");
-        }
-
-        // TEST 6: Read-Only CAAnimation Safety (Spotify / LiveContainer fix)
-        printf("\n[Test 6] Testing Read-Only CAAnimation Safety (Spotify crash regression test)...\n");
+        // TEST 4: Read-Only CAAnimation Safety (Spotify / LiveContainer fix)
+        printf("\n[Test 4] Testing Read-Only CAAnimation Safety (Spotify crash regression test)...\n");
         CALayer *sourceLayer = [[CALayer alloc] init];
         CALayer *destLayer = [[CALayer alloc] init];
         CABasicAnimation *baseAnim = [CABasicAnimation animationWithKeyPath:@"opacity"];
@@ -126,9 +116,7 @@ int main(int argc, const char * argv[]) {
 
             // Direct setter call on read-only animation must NOT crash
             if ([attachedAnim respondsToSelector:@selector(setPreferredFrameRateRange:)]) {
-                [attachedAnim setValue:[NSValue valueWithBytes:&(CAFrameRateRange){120.0f, 120.0f, 120.0f}
-                                                      objCType:@encode(CAFrameRateRange)]
-                                forKey:@"preferredFrameRateRange"];
+                SetRange(attachedAnim, CAFrameRateRangeMake(80, 120, 120));
                 printf("  ✓ [CAAnimation setPreferredFrameRateRange:] on read-only animation caught safely\n");
             }
         } else {
