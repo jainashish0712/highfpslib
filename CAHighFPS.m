@@ -341,6 +341,479 @@ static void highfps_presentDrawable_afterMinimumDuration(id self, SEL _cmd, id d
     }
 }
 
+#pragma mark - Animation Speed & Floating Selector HUD (from AnimBoost)
+
+#if TARGET_OS_IOS
+#include <mach-o/dyld.h>
+#include <math.h>
+
+#ifndef ANIM_SPEED_DEFAULT
+#define ANIM_SPEED_DEFAULT 2.0f // default speed: 2x faster == Android "animation scale 0.5x"
+#endif
+
+static const float kAnimSpeeds[] = {1.0f, 1.25f, 1.5f, 2.0f, 3.0f, 4.0f};
+static const NSInteger kAnimSpeedCount = (NSInteger)(sizeof(kAnimSpeeds) / sizeof(kAnimSpeeds[0]));
+static NSString *const kAnimSpeedKey = @"CAHighFPS.AnimSpeed";
+static NSString *const kAnimShowHUDKey = @"CAHighFPS.AnimShowHUD";
+static NSString *const kAnimHUDPosKey = @"CAHighFPS.AnimHUDPosition";
+
+static float s_animSpeed = ANIM_SPEED_DEFAULT;
+static BOOL s_showAnimHUD = YES;
+
+static NSNumber *AnimNum(id value) {
+    return [value isKindOfClass:[NSNumber class]] ? value : nil;
+}
+
+static BOOL IsDebugBadgeWindow(UIWindow *window) {
+#if CAHIGHFPS_DEBUG
+    return (s_badge && window == s_badge);
+#else
+    (void)window;
+    return NO;
+#endif
+}
+
+static void LoadAnimSpeedSettings(void) {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    s_animSpeed = ANIM_SPEED_DEFAULT;
+    NSNumber *savedSpeed = AnimNum([ud objectForKey:kAnimSpeedKey]);
+    if (savedSpeed) {
+        float speed = savedSpeed.floatValue;
+        if (speed >= 0.25f && speed <= 10.0f) {
+            s_animSpeed = speed;
+        }
+    }
+    s_showAnimHUD = YES;
+    NSNumber *savedShow = AnimNum([ud objectForKey:kAnimShowHUDKey]);
+    if (savedShow) {
+        s_showAnimHUD = savedShow.boolValue;
+    }
+}
+
+static NSArray<UIWindow *> *AnimAppWindows(void) {
+    NSMutableArray<UIWindow *> *windows = [NSMutableArray array];
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+            if ([scene isKindOfClass:[UIWindowScene class]]) {
+                [windows addObjectsFromArray:((UIWindowScene *)scene).windows];
+            }
+        }
+    } else {
+        [windows addObjectsFromArray:[UIApplication sharedApplication].windows];
+    }
+    return windows;
+}
+
+// Speeds up a window's Core Animation clock (keeps spring physics; timeOffset keeps local time continuous
+// so lowering speed never pushes running animations into the "future").
+static void SetWindowAnimationSpeed(UIWindow *window, float speed) {
+    if (!window || IsDebugBadgeWindow(window)) return;
+    if (speed < 0.25f || speed > 10.0f) return;
+    CALayer *layer = window.layer;
+    if (!layer || layer.speed == speed) return;
+    CFTimeInterval parentNow = CACurrentMediaTime();
+    CFTimeInterval localNow = [layer convertTime:parentNow fromLayer:nil];
+    layer.speed = speed;
+    layer.timeOffset = localNow - (parentNow - layer.beginTime) * speed;
+}
+
+static void ApplyAnimationSpeedToAllWindows(void) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            ApplyAnimationSpeedToAllWindows();
+        });
+        return;
+    }
+    for (UIWindow *window in AnimAppWindows()) {
+        SetWindowAnimationSpeed(window, s_animSpeed);
+    }
+}
+
+static NSString *AnimSpeedStatusText(void) {
+    NSInteger eligible = 0;
+    NSInteger matched = 0;
+    for (UIWindow *window in AnimAppWindows()) {
+        if (IsDebugBadgeWindow(window) || window.hidden) continue;
+        eligible++;
+        if (window.layer && fabsf(window.layer.speed - s_animSpeed) < 0.01f) {
+            matched++;
+        }
+    }
+    const char *execPath = _dyld_get_image_name(0);
+    NSString *hostPath = execPath ? [@(execPath) stringByDeletingLastPathComponent] : nil;
+    NSBundle *hostBundle = hostPath ? [NSBundle bundleWithPath:hostPath] : [NSBundle mainBundle];
+    id hostKey = hostBundle.infoDictionary[@"CADisableMinimumFrameDurationOnPhone"];
+    NSString *speedText = (fabsf(s_animSpeed - 1.0f) < 0.01f)
+        ? @"Off (1x)"
+        : [NSString stringWithFormat:@"%gx", s_animSpeed];
+    return [NSString stringWithFormat:@"Speed: %@ (%ld/%ld windows)\nplist key in %@: %@ · Low Power: %@\n%@",
+            speedText,
+            (long)matched,
+            (long)eligible,
+            hostPath.lastPathComponent ?: @"?",
+            hostKey ? @"yes" : @"MISSING (no 120Hz)",
+            [NSProcessInfo processInfo].lowPowerModeEnabled ? @"ON (caps 60)" : @"off",
+            [NSBundle mainBundle].bundleIdentifier ?: @"?"];
+}
+
+@interface AnimSpeedHUDView : UIView <UIGestureRecognizerDelegate>
+- (void)expand;
+- (void)collapse;
+- (void)refresh;
+@end
+
+static AnimSpeedHUDView *s_animHUD = nil;
+
+@implementation AnimSpeedHUDView {
+    UIView *_pill;
+    UIView *_panel;
+    UILabel *_pillLabel;
+    UILabel *_statusLabel;
+    UISegmentedControl *_speedControl;
+    BOOL _expanded;
+    BOOL _dragging;
+    CGPoint _position; // pill center as fraction of safe area: x 0 = left edge, 1 = right edge
+}
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) return nil;
+
+    self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.backgroundColor = [UIColor clearColor];
+
+    NSArray *saved = [[NSUserDefaults standardUserDefaults] arrayForKey:kAnimHUDPosKey];
+    if (saved.count == 2 && AnimNum(saved[0]) && AnimNum(saved[1])) {
+        _position = CGPointMake([saved[0] doubleValue] < 0.5 ? 0.0 : 1.0,
+                                fmin(fmax([saved[1] doubleValue], 0.0), 1.0));
+    } else {
+        // Right edge, 70% down safe area — stays clear of the optional top-left debug badge
+        _position = CGPointMake(1.0, 0.7);
+    }
+
+    _pill = [[UIView alloc] init];
+    _pill.backgroundColor = [UIColor colorWithWhite:0.0f alpha:0.55f];
+    _pill.layer.cornerRadius = 14.0f;
+    _pill.accessibilityLabel = @"Animation Speed";
+
+    _pillLabel = [[UILabel alloc] init];
+    _pillLabel.font = [UIFont monospacedDigitSystemFontOfSize:12.0 weight:UIFontWeightSemibold];
+    _pillLabel.textColor = [UIColor whiteColor];
+    _pillLabel.textAlignment = NSTextAlignmentCenter;
+    [_pill addSubview:_pillLabel];
+
+    [_pill addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(toggle)]];
+    [_pill addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)]];
+    [self addSubview:_pill];
+
+    _panel = [[UIView alloc] init];
+    _panel.backgroundColor = [UIColor colorWithWhite:0.1f alpha:0.94f];
+    _panel.layer.cornerRadius = 14.0f;
+    if (@available(iOS 13.0, *)) {
+        _panel.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    }
+    _panel.hidden = YES;
+
+    UILabel *title = [[UILabel alloc] init];
+    title.text = @"Animation Speed";
+    title.font = [UIFont boldSystemFontOfSize:13.0];
+    title.textColor = [UIColor whiteColor];
+
+    _speedControl = [[UISegmentedControl alloc] initWithItems:@[@"Off", @"1.25x", @"1.5x", @"2x", @"3x", @"4x"]];
+    _speedControl.apportionsSegmentWidthsByContent = YES;
+    [_speedControl addTarget:self action:@selector(speedChanged) forControlEvents:UIControlEventValueChanged];
+
+    _statusLabel = [[UILabel alloc] init];
+    _statusLabel.numberOfLines = 0;
+    _statusLabel.font = [UIFont systemFontOfSize:11.0];
+    _statusLabel.textColor = [UIColor lightGrayColor];
+
+    UIButton *hideButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [hideButton setTitle:@"Hide HUD" forState:UIControlStateNormal];
+    [hideButton addTarget:self action:@selector(hideTapped) forControlEvents:UIControlEventTouchUpInside];
+
+    UIButton *resetButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [resetButton setTitle:@"Reset" forState:UIControlStateNormal];
+    [resetButton addTarget:self action:@selector(resetTapped) forControlEvents:UIControlEventTouchUpInside];
+
+    UIStackView *buttons = [[UIStackView alloc] initWithArrangedSubviews:@[hideButton, resetButton]];
+    buttons.distribution = UIStackViewDistributionFillEqually;
+
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[title, _speedControl, _statusLabel, buttons]];
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 8.0;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [_panel addSubview:stack];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [stack.topAnchor constraintEqualToAnchor:_panel.topAnchor constant:12.0],
+        [stack.bottomAnchor constraintEqualToAnchor:_panel.bottomAnchor constant:-8.0],
+        [stack.leadingAnchor constraintEqualToAnchor:_panel.leadingAnchor constant:12.0],
+        [stack.trailingAnchor constraintEqualToAnchor:_panel.trailingAnchor constant:-12.0],
+    ]];
+    [self addSubview:_panel];
+
+    UITapGestureRecognizer *outside = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(collapse)];
+    outside.delegate = self;
+    [self addGestureRecognizer:outside];
+
+    [self refresh];
+    return self;
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)recognizer shouldReceiveTouch:(UITouch *)touch {
+    return touch.view == self;
+}
+
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
+    return _expanded || CGRectContainsPoint(CGRectInset(_pill.frame, -6.0, -6.0), point);
+}
+
+- (CGRect)usableArea {
+    UIEdgeInsets safe = self.safeAreaInsets;
+    return UIEdgeInsetsInsetRect(self.bounds, UIEdgeInsetsMake(safe.top + 4.0, safe.left + 4.0, safe.bottom + 4.0, safe.right + 4.0));
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGRect area = [self usableArea];
+    CGSize pillSize = CGSizeMake(MAX(48.0, [_pillLabel sizeThatFits:CGSizeZero].width + 20.0), 28.0);
+    if (!_dragging) {
+        CGFloat x = (_position.x < 0.5)
+            ? CGRectGetMinX(area) + pillSize.width / 2.0
+            : CGRectGetMaxX(area) - pillSize.width / 2.0;
+        CGFloat y = CGRectGetMinY(area) + pillSize.height / 2.0 + _position.y * MAX(0.0, area.size.height - pillSize.height);
+        _pill.bounds = CGRectMake(0.0, 0.0, pillSize.width, pillSize.height);
+        _pill.center = CGPointMake(x, y);
+    }
+    _pillLabel.frame = _pill.bounds;
+    if (_expanded) {
+        CGFloat width = MIN(280.0, area.size.width);
+        CGFloat height = [_panel systemLayoutSizeFittingSize:CGSizeMake(width, 0.0)
+                               withHorizontalFittingPriority:UILayoutPriorityRequired
+                                     verticalFittingPriority:UILayoutPriorityFittingSizeLevel].height;
+        CGFloat x = (_position.x < 0.5) ? CGRectGetMinX(area) : CGRectGetMaxX(area) - width;
+        CGFloat y = CGRectGetMaxY(_pill.frame) + 6.0;
+        if (y + height > CGRectGetMaxY(area)) {
+            y = CGRectGetMinY(_pill.frame) - 6.0 - height;
+        }
+        _panel.frame = CGRectMake(x, MAX(CGRectGetMinY(area), y), width, height);
+    }
+}
+
+- (void)refresh {
+    _pillLabel.text = (fabsf(s_animSpeed - 1.0f) < 0.01f)
+        ? @"Off"
+        : [NSString stringWithFormat:@"%gx", s_animSpeed];
+    NSInteger index = UISegmentedControlNoSegment;
+    for (NSInteger i = 0; i < kAnimSpeedCount; i++) {
+        if (fabsf(kAnimSpeeds[i] - s_animSpeed) < 0.01f) {
+            index = i;
+            break;
+        }
+    }
+    _speedControl.selectedSegmentIndex = index;
+    _statusLabel.text = AnimSpeedStatusText();
+    [self setNeedsLayout];
+}
+
+- (void)toggle {
+    if (_expanded) {
+        [self collapse];
+    } else {
+        [self expand];
+    }
+}
+
+- (void)expand {
+    _expanded = YES;
+    _panel.hidden = NO;
+    [self refresh];
+}
+
+- (void)collapse {
+    _expanded = NO;
+    _panel.hidden = YES;
+    [self setNeedsLayout];
+}
+
+- (void)drag:(UIPanGestureRecognizer *)pan {
+    CGPoint point = [pan locationInView:self];
+    if (pan.state == UIGestureRecognizerStateBegan || pan.state == UIGestureRecognizerStateChanged) {
+        if (_expanded) [self collapse];
+        _dragging = YES;
+        _pill.center = point;
+        return;
+    }
+    if (pan.state != UIGestureRecognizerStateEnded && pan.state != UIGestureRecognizerStateCancelled) return;
+    _dragging = NO;
+    CGRect area = [self usableArea];
+    CGFloat travel = MAX(1.0, area.size.height - _pill.bounds.size.height);
+    _position = CGPointMake((point.x < CGRectGetMidX(self.bounds)) ? 0.0 : 1.0,
+                            fmin(fmax((point.y - CGRectGetMinY(area) - _pill.bounds.size.height / 2.0) / travel, 0.0), 1.0));
+    [[NSUserDefaults standardUserDefaults] setObject:@[@(_position.x), @(_position.y)] forKey:kAnimHUDPosKey];
+    [self setNeedsLayout];
+    __weak typeof(self) weakSelf = self;
+    [UIView animateWithDuration:0.2 animations:^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf layoutIfNeeded];
+    }];
+}
+
+- (void)speedChanged {
+    NSInteger i = _speedControl.selectedSegmentIndex;
+    if (i < 0 || i >= kAnimSpeedCount) return;
+    s_animSpeed = kAnimSpeeds[i];
+    [[NSUserDefaults standardUserDefaults] setFloat:s_animSpeed forKey:kAnimSpeedKey];
+    ApplyAnimationSpeedToAllWindows();
+    [self refresh];
+}
+
+- (void)hideTapped {
+    s_showAnimHUD = NO;
+    [[NSUserDefaults standardUserDefaults] setBool:NO forKey:kAnimShowHUDKey];
+    [self collapse];
+    [self removeFromSuperview];
+}
+
+- (void)resetTapped {
+    [[NSUserDefaults standardUserDefaults] removeObjectForKey:kAnimSpeedKey];
+    s_animSpeed = ANIM_SPEED_DEFAULT;
+    ApplyAnimationSpeedToAllWindows();
+    [self refresh];
+}
+
+@end
+
+static UIWindow *AnimHostWindow(void) {
+    UIWindow *fallback = nil;
+    for (UIWindow *window in AnimAppWindows()) {
+        NSString *name = NSStringFromClass(window.class);
+        if (window.hidden ||
+            IsDebugBadgeWindow(window) ||
+            window.windowLevel >= UIWindowLevelStatusBar ||
+            [name containsString:@"Keyboard"] ||
+            [name containsString:@"TextEffects"]) {
+            continue;
+        }
+        if (window.isKeyWindow) return window;
+        if (!fallback) fallback = window;
+    }
+    return fallback;
+}
+
+static void AttachAnimSpeedHUD(void) {
+    if (!s_showAnimHUD) return;
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            AttachAnimSpeedHUD();
+        });
+        return;
+    }
+    @try {
+        UIWindow *window = AnimHostWindow();
+        if (!window) return;
+        if (!s_animHUD) {
+            s_animHUD = [[AnimSpeedHUDView alloc] initWithFrame:window.bounds];
+        }
+        if (s_animHUD.superview != window) {
+            s_animHUD.frame = window.bounds;
+            [window addSubview:s_animHUD];
+        } else if (window.subviews.lastObject != s_animHUD) {
+            [window bringSubviewToFront:s_animHUD];
+        }
+    } @catch (NSException *e) {
+    }
+}
+
+// 3-finger long press (0.8s) anywhere brings a hidden Animation Speed HUD back and expands it.
+@interface AnimSpeedRestoreGesture : NSObject <UIGestureRecognizerDelegate>
+@end
+
+@implementation AnimSpeedRestoreGesture
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)recognizer shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
+    return YES;
+}
+
+- (void)restore:(UILongPressGestureRecognizer *)recognizer {
+    if (recognizer.state != UIGestureRecognizerStateBegan) return;
+    s_showAnimHUD = YES;
+    [[NSUserDefaults standardUserDefaults] setBool:YES forKey:kAnimShowHUDKey];
+    AttachAnimSpeedHUD();
+    [s_animHUD expand];
+}
+
+@end
+
+static AnimSpeedRestoreGesture *s_animRestoreGesture = nil;
+
+static void AddAnimRestoreGesture(UIWindow *window) {
+    if (!window || IsDebugBadgeWindow(window)) return;
+    static char key;
+    if (objc_getAssociatedObject(window, &key)) return;
+    UILongPressGestureRecognizer *press = [[UILongPressGestureRecognizer alloc] initWithTarget:s_animRestoreGesture action:@selector(restore:)];
+    press.numberOfTouchesRequired = 3;
+    press.minimumPressDuration = 0.8;
+    press.cancelsTouchesInView = NO;
+    press.delaysTouchesBegan = NO;
+    press.delaysTouchesEnded = NO;
+    press.delegate = s_animRestoreGesture;
+    [window addGestureRecognizer:press];
+    objc_setAssociatedObject(window, &key, press, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static void StartAnimHUDTimer(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSTimer *timer = [NSTimer timerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) {
+            AttachAnimSpeedHUD();
+        }];
+        [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            AttachAnimSpeedHUD();
+        });
+    });
+}
+
+static void InitAnimationSpeed(void) {
+    LoadAnimSpeedSettings();
+    s_animRestoreGesture = [[AnimSpeedRestoreGesture alloc] init];
+
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    [nc addObserverForName:UIWindowDidBecomeVisibleNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+        void (^applyBlock)(void) = ^{
+            UIWindow *window = note.object;
+            if (![window isKindOfClass:[UIWindow class]]) return;
+            if (IsDebugBadgeWindow(window)) return;
+            SetWindowAnimationSpeed(window, s_animSpeed);
+            @try {
+                AddAnimRestoreGesture(window);
+            } @catch (NSException *e) {
+            }
+            StartAnimHUDTimer();
+        };
+        if ([NSThread isMainThread]) {
+            applyBlock();
+        } else {
+            dispatch_async(dispatch_get_main_queue(), applyBlock);
+        }
+    }];
+    [nc addObserverForName:UIWindowDidBecomeKeyNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+        AttachAnimSpeedHUD();
+    }];
+    [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+        ApplyAnimationSpeedToAllWindows();
+    }];
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        ApplyAnimationSpeedToAllWindows();
+        StartAnimHUDTimer();
+    });
+}
+#endif
+
 #pragma mark - Initialization
 
 static void InitSwizzling(void) {
@@ -418,6 +891,9 @@ __attribute__((constructor))
 static void CAHighFPS_Init(void) {
     @autoreleasepool {
         InitSwizzling();
+#if TARGET_OS_IOS
+        InitAnimationSpeed();
+#endif
         NSLog(@"[CAHighFPS] Loaded into %@ - stock refresh behaviour, 80Hz requests promoted to 120Hz.", [NSBundle mainBundle].bundleIdentifier);
     }
 }
