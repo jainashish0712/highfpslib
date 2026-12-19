@@ -47,8 +47,15 @@ static atomic_int s_rateMode; // defaults to RefreshRateModeAuto (0)
 static atomic_bool s_isTouching;
 static _Atomic double s_lastScrollActivityTime;
 
+#if TARGET_OS_IOS
+static void WakeCoastDriver(void);
+#endif
+
 static inline void MarkScrollActivity(void) {
     atomic_store_explicit(&s_lastScrollActivityTime, CACurrentMediaTime(), memory_order_relaxed);
+#if TARGET_OS_IOS
+    WakeCoastDriver();
+#endif
 }
 
 static inline BOOL IsScrollMotionActive(void) {
@@ -334,6 +341,10 @@ static __thread BOOL s_inProbeLink; // lets PassiveFrameProbe register without a
 }
 
 - (void)highfps_setPreferredFrameRateRange:(CAFrameRateRange)range {
+    if (s_inProbeLink) {
+        [self highfps_setPreferredFrameRateRange:range];
+        return;
+    }
     [self highfps_setPreferredFrameRateRange:MapRange(SrcLink, range)];
 }
 
@@ -623,6 +634,115 @@ static void ApplyAnimationSpeedToAllWindows(void) {
     }
     for (UIWindow *window in AnimAppWindows()) {
         SetWindowAnimationSpeed(window, s_animSpeed);
+    }
+}
+
+#pragma mark - Active Coast DisplayLink Driver (Forces Real ProMotion 120Hz During Scroll/Coast)
+
+@interface CoastRefreshDriver : NSObject
++ (instancetype)sharedInstance;
+- (void)start;
+- (void)wake;
+- (void)pause;
+@end
+
+static CADisplayLink *s_coastLink = nil;
+
+@implementation CoastRefreshDriver
+
++ (instancetype)sharedInstance {
+    static CoastRefreshDriver *driver = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        driver = [[CoastRefreshDriver alloc] init];
+    });
+    return driver;
+}
+
+- (void)applyRangeForMode:(int)mode onLink:(CADisplayLink *)link {
+    if (@available(iOS 15.0, *)) {
+        float target = (mode == RefreshRateModeForce60) ? FPS_STOCK_MAX : FPS_HIGH;
+        CAFrameRateRange wanted = CAFrameRateRangeMake(target, target, target);
+        if (!RangeEqual(link.preferredFrameRateRange, wanted)) {
+            s_inProbeLink = YES;
+            link.preferredFrameRateRange = wanted;
+            s_inProbeLink = NO;
+        }
+    }
+}
+
+- (void)onTick:(CADisplayLink *)link {
+    int mode = atomic_load_explicit(&s_rateMode, memory_order_relaxed);
+    if (mode == RefreshRateModeAuto && !IsScrollMotionActive()) {
+        link.paused = YES;
+        return;
+    }
+    [self applyRangeForMode:mode onLink:link];
+}
+
+- (void)start {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self start];
+        });
+        return;
+    }
+    if (s_coastLink) {
+        [self wake];
+        return;
+    }
+    s_coastLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onTick:)];
+    int mode = atomic_load_explicit(&s_rateMode, memory_order_relaxed);
+    [self applyRangeForMode:mode onLink:s_coastLink];
+    s_inProbeLink = YES;
+    [s_coastLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+    s_inProbeLink = NO;
+    if (mode == RefreshRateModeAuto && !IsScrollMotionActive()) {
+        s_coastLink.paused = YES;
+    }
+}
+
+- (void)wake {
+    if (!s_coastLink) return;
+    int mode = atomic_load_explicit(&s_rateMode, memory_order_relaxed);
+    if (mode == RefreshRateModeAuto && !IsScrollMotionActive()) return;
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self wake];
+        });
+        return;
+    }
+    [self applyRangeForMode:mode onLink:s_coastLink];
+    if (s_coastLink.paused) {
+        s_coastLink.paused = NO;
+    }
+}
+
+- (void)pause {
+    if (!s_coastLink) return;
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self pause];
+        });
+        return;
+    }
+    s_coastLink.paused = YES;
+}
+
+@end
+
+static void WakeCoastDriver(void) {
+    if (!s_coastLink) return;
+    int mode = atomic_load_explicit(&s_rateMode, memory_order_relaxed);
+    if (mode == RefreshRateModeAuto && !IsScrollMotionActive()) return;
+    if ([NSThread isMainThread]) {
+        if (s_coastLink.paused) {
+            [[CoastRefreshDriver sharedInstance] wake];
+        }
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[CoastRefreshDriver sharedInstance] wake];
+        });
     }
 }
 
@@ -1096,6 +1216,7 @@ static AnimSpeedHUDView *s_animHUD = nil;
     if (i < RefreshRateModeAuto || i > RefreshRateModeForce120) return;
     atomic_store_explicit(&s_rateMode, (int)i, memory_order_relaxed);
     [[NSUserDefaults standardUserDefaults] setInteger:i forKey:kRateModeKey];
+    [[CoastRefreshDriver sharedInstance] wake];
     [self refresh];
 }
 
@@ -1137,6 +1258,7 @@ static AnimSpeedHUDView *s_animHUD = nil;
     [[NSUserDefaults standardUserDefaults] removeObjectForKey:kRateModeKey];
     s_animSpeed = ANIM_SPEED_DEFAULT;
     atomic_store_explicit(&s_rateMode, RefreshRateModeAuto, memory_order_relaxed);
+    [[CoastRefreshDriver sharedInstance] wake];
     ApplyAnimationSpeedToAllWindows();
     [self refresh];
 }
@@ -1263,11 +1385,19 @@ static void InitAnimationSpeed(void) {
     }];
     [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
         ApplyAnimationSpeedToAllWindows();
+        [[CoastRefreshDriver sharedInstance] wake];
+    }];
+    [nc addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+        [[CoastRefreshDriver sharedInstance] pause];
+    }];
+    [nc addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+        [[CoastRefreshDriver sharedInstance] pause];
     }];
 
     dispatch_async(dispatch_get_main_queue(), ^{
         ApplyAnimationSpeedToAllWindows();
         StartAnimHUDTimer();
+        [[CoastRefreshDriver sharedInstance] start];
     });
 }
 #endif
