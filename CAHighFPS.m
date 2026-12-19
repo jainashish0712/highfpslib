@@ -3,6 +3,8 @@
 #import <Metal/Metal.h>
 #import <objc/runtime.h>
 #include <stdatomic.h>
+#include <os/lock.h>
+#include <string.h>
 #include <TargetConditionals.h>
 
 #if TARGET_OS_IOS
@@ -118,9 +120,87 @@ static inline CFTimeInterval EffectiveDuration(CFTimeInterval duration) {
     return NoEightyDuration(duration);
 }
 
-#pragma mark - Debug Badge (only in builds made with -DCAHIGHFPS_DEBUG=1)
+#pragma mark - Passive Probe Telemetry (Zero-Guesswork Measurement)
 
 typedef NS_ENUM(int, NoEightySource) { SrcScroll, SrcGesture, SrcAnim, SrcLink, SrcCount };
+
+static const char *kProbeSourceNames[SrcCount] = { "scroll", "gesture", "anim", "link" };
+static atomic_bool s_probeActive; // default NO: zero cost & zero behavior change when off
+
+#define PROBE_REQ_CAP 12
+#define PROBE_SLOW_CAP 10
+
+typedef struct {
+    int src;
+    CAFrameRateRange orig;
+    CAFrameRateRange mapped;
+    const char *phase;
+} ProbeReqEntry;
+
+typedef struct {
+    double t;
+    double dtMs;
+    int vsyncHz;
+    double vsyncMs;
+    const char *phase;
+} ProbeSlowFrame;
+
+static os_unfair_lock s_probeLock = OS_UNFAIR_LOCK_INIT;
+static double s_probeStartTime;
+static double s_probeEndTime;
+static uint32_t s_probeFrames;
+static double s_probeSumMs;
+static double s_probeMaxMs;
+static int s_probeMinHz;
+static uint32_t s_probeHzBuckets[5]; // 120+, 90-114, 75-89 (80), 55-74 (60), <55
+static uint32_t s_probeDtBuckets[5]; // <=9.5, <=13.5, <=18.5, <=28, >28
+static ProbeReqEntry s_probeReqs[PROBE_REQ_CAP];
+static uint32_t s_probeReqHead;
+static uint32_t s_probeReqCount;
+static ProbeSlowFrame s_probeSlows[PROBE_SLOW_CAP];
+static uint32_t s_probeSlowHead;
+static uint32_t s_probeSlowCount;
+
+static inline const char *ProbePhaseName(void) {
+    if (atomic_load_explicit(&s_isTouching, memory_order_relaxed)) return "TOUCH";
+    double last = atomic_load_explicit(&s_lastScrollActivityTime, memory_order_relaxed);
+    if (last <= 0.0) return "IDLE";
+    double dt = CACurrentMediaTime() - last;
+    if (dt < 0.25) return "COAST";
+    if (dt < SCROLL_SETTLE_HOLD_SECONDS) return "SETTLE";
+    return "IDLE";
+}
+
+static inline void ProbeResetLocked(double now) {
+    s_probeStartTime = now;
+    s_probeEndTime = 0.0;
+    s_probeFrames = 0;
+    s_probeSumMs = 0.0;
+    s_probeMaxMs = 0.0;
+    s_probeMinHz = 0;
+    memset(s_probeHzBuckets, 0, sizeof(s_probeHzBuckets));
+    memset(s_probeDtBuckets, 0, sizeof(s_probeDtBuckets));
+    s_probeReqHead = 0;
+    s_probeReqCount = 0;
+    s_probeSlowHead = 0;
+    s_probeSlowCount = 0;
+}
+
+static inline void ProbeRecordRequest(NoEightySource src, CAFrameRateRange orig, CAFrameRateRange mapped) {
+    if (!atomic_load_explicit(&s_probeActive, memory_order_relaxed)) return;
+    const char *phase = ProbePhaseName();
+    os_unfair_lock_lock(&s_probeLock);
+    ProbeReqEntry *e = &s_probeReqs[s_probeReqHead];
+    e->src = (int)src;
+    e->orig = orig;
+    e->mapped = mapped;
+    e->phase = phase;
+    s_probeReqHead = (s_probeReqHead + 1) % PROBE_REQ_CAP;
+    if (s_probeReqCount < PROBE_REQ_CAP) s_probeReqCount++;
+    os_unfair_lock_unlock(&s_probeLock);
+}
+
+#pragma mark - Debug Badge (only in builds made with -DCAHIGHFPS_DEBUG=1)
 
 #if CAHIGHFPS_DEBUG && TARGET_OS_IOS
 #import <stdatomic.h>
@@ -192,13 +272,12 @@ static void DebugNote(NoEightySource src, CAFrameRateRange from, CAFrameRateRang
 }
 #endif
 
-// EffectiveRange plus, in debug builds, a badge note whenever the rule changed the request.
+// EffectiveRange plus optional passive probe recording and (in debug builds) badge notes.
 static inline CAFrameRateRange MapRange(NoEightySource src, CAFrameRateRange r) {
     CAFrameRateRange mapped = EffectiveRange(r);
+    ProbeRecordRequest(src, r, mapped);
 #if CAHIGHFPS_DEBUG && TARGET_OS_IOS
     if (!RangeEqual(r, mapped)) DebugNote(src, r, mapped);
-#else
-    (void)src;
 #endif
     return mapped;
 }
@@ -229,6 +308,7 @@ static void SwizzleInstanceMethod(Class cls, SEL origSEL, SEL swizzledSEL) {
 #pragma mark - CADisplayLink Hooks
 
 static __thread BOOL s_inSetFPS; // guards against CA's fps/range setters calling each other
+static __thread BOOL s_inProbeLink; // lets PassiveFrameProbe register without altering its frame rate
 
 @interface CADisplayLink (HighFPS)
 @end
@@ -236,6 +316,10 @@ static __thread BOOL s_inSetFPS; // guards against CA's fps/range setters callin
 @implementation CADisplayLink (HighFPS)
 
 - (void)highfps_addToRunLoop:(NSRunLoop *)runloop forMode:(NSRunLoopMode)mode {
+    if (s_inProbeLink) {
+        [self highfps_addToRunLoop:runloop forMode:mode];
+        return;
+    }
     if (@available(iOS 15.0, *)) {
         // A link the app never configured (or any link added during scroll/coast or forced mode) runs through our hook.
         int mode = atomic_load_explicit(&s_rateMode, memory_order_relaxed);
@@ -539,6 +623,191 @@ static void ApplyAnimationSpeedToAllWindows(void) {
     }
 }
 
+#pragma mark - Passive Frame Probe (Read-Only CADisplayLink Observer)
+
+@interface PassiveFrameProbe : NSObject
++ (instancetype)sharedInstance;
+- (BOOL)isRunning;
+- (void)start;
+- (void)stop;
+- (NSString *)shortSummary;
+- (NSString *)buildReport;
+@end
+
+@implementation PassiveFrameProbe {
+    CADisplayLink *_link;
+    double _lastTimestamp;
+}
+
++ (instancetype)sharedInstance {
+    static PassiveFrameProbe *probe = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        probe = [[PassiveFrameProbe alloc] init];
+    });
+    return probe;
+}
+
+- (BOOL)isRunning {
+    return atomic_load_explicit(&s_probeActive, memory_order_relaxed);
+}
+
+- (void)start {
+    if (_link) return;
+    double now = CACurrentMediaTime();
+    os_unfair_lock_lock(&s_probeLock);
+    ProbeResetLocked(now);
+    os_unfair_lock_unlock(&s_probeLock);
+    _lastTimestamp = 0.0;
+    atomic_store_explicit(&s_probeActive, YES, memory_order_relaxed);
+
+    _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(onTick:)];
+    s_inProbeLink = YES;
+    [_link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+    s_inProbeLink = NO;
+}
+
+- (void)stop {
+    atomic_store_explicit(&s_probeActive, NO, memory_order_relaxed);
+    if (_link) {
+        [_link invalidate];
+        _link = nil;
+    }
+    _lastTimestamp = 0.0;
+    os_unfair_lock_lock(&s_probeLock);
+    if (s_probeStartTime > 0.0 && s_probeEndTime <= 0.0) {
+        s_probeEndTime = CACurrentMediaTime();
+    }
+    os_unfair_lock_unlock(&s_probeLock);
+}
+
+- (void)onTick:(CADisplayLink *)link {
+    double ts = link.timestamp;
+    double vsyncDur = link.targetTimestamp - ts;
+    int vsyncHz = (vsyncDur > 0.0001) ? (int)lround(1.0 / vsyncDur) : 0;
+    double vsyncMs = (vsyncDur > 0.0001) ? (vsyncDur * 1000.0) : 0.0;
+    double dtMs = (_lastTimestamp > 0.0) ? ((ts - _lastTimestamp) * 1000.0) : 0.0;
+    _lastTimestamp = ts;
+
+    if (dtMs <= 0.5 || dtMs >= 500.0) return;
+
+    const char *phase = ProbePhaseName();
+    os_unfair_lock_lock(&s_probeLock);
+    s_probeFrames++;
+    s_probeSumMs += dtMs;
+    if (dtMs > s_probeMaxMs) s_probeMaxMs = dtMs;
+    if (vsyncHz > 0) {
+        if (s_probeMinHz == 0 || vsyncHz < s_probeMinHz) s_probeMinHz = vsyncHz;
+        if (vsyncHz >= 115) s_probeHzBuckets[0]++;
+        else if (vsyncHz >= 90) s_probeHzBuckets[1]++;
+        else if (vsyncHz >= 75) s_probeHzBuckets[2]++;
+        else if (vsyncHz >= 55) s_probeHzBuckets[3]++;
+        else s_probeHzBuckets[4]++;
+    }
+    if (dtMs <= 9.5) s_probeDtBuckets[0]++;
+    else if (dtMs <= 13.5) s_probeDtBuckets[1]++;
+    else if (dtMs <= 18.5) s_probeDtBuckets[2]++;
+    else if (dtMs <= 28.0) s_probeDtBuckets[3]++;
+    else s_probeDtBuckets[4]++;
+
+    if (dtMs > 11.5) {
+        ProbeSlowFrame *sf = &s_probeSlows[s_probeSlowHead];
+        sf->t = ts - s_probeStartTime;
+        sf->dtMs = dtMs;
+        sf->vsyncHz = vsyncHz;
+        sf->vsyncMs = vsyncMs;
+        sf->phase = phase;
+        s_probeSlowHead = (s_probeSlowHead + 1) % PROBE_SLOW_CAP;
+        if (s_probeSlowCount < PROBE_SLOW_CAP) s_probeSlowCount++;
+    }
+    os_unfair_lock_unlock(&s_probeLock);
+}
+
+- (NSString *)shortSummary {
+    os_unfair_lock_lock(&s_probeLock);
+    uint32_t frames = s_probeFrames;
+    int minHz = s_probeMinHz;
+    double maxMs = s_probeMaxMs;
+    uint32_t slowTotal = s_probeDtBuckets[1] + s_probeDtBuckets[2] + s_probeDtBuckets[3] + s_probeDtBuckets[4];
+    os_unfair_lock_unlock(&s_probeLock);
+    if (frames == 0) {
+        return [self isRunning] ? @"Probe: recording..." : @"Probe: off (tap Probe to measure)";
+    }
+    return [NSString stringWithFormat:@"Probe: %uf · minHz %d · max %.1fms · >9.5ms:%u",
+            frames, minHz, maxMs, slowTotal];
+}
+
+- (NSString *)buildReport {
+    const char *execPath = _dyld_get_image_name(0);
+    NSString *hostPath = execPath ? [@(execPath) stringByDeletingLastPathComponent] : nil;
+    NSBundle *hostBundle = hostPath ? [NSBundle bundleWithPath:hostPath] : [NSBundle mainBundle];
+    id hostKey = hostBundle.infoDictionary[@"CADisableMinimumFrameDurationOnPhone"];
+    NSInteger maxFPS = [UIScreen mainScreen].maximumFramesPerSecond;
+    BOOL lpm = [NSProcessInfo processInfo].lowPowerModeEnabled;
+    int rateMode = atomic_load_explicit(&s_rateMode, memory_order_relaxed);
+    NSString *rateText = (rateMode == RefreshRateModeForce60) ? @"Force 60Hz"
+        : (rateMode == RefreshRateModeForce120) ? @"Force 120Hz"
+        : @"Auto";
+
+    ProbeSlowFrame slowsCopy[PROBE_SLOW_CAP];
+    ProbeReqEntry reqsCopy[PROBE_REQ_CAP];
+    os_unfair_lock_lock(&s_probeLock);
+    double start = s_probeStartTime;
+    double end = (s_probeEndTime > 0.0) ? s_probeEndTime : CACurrentMediaTime();
+    uint32_t frames = s_probeFrames;
+    double avgMs = (frames > 0) ? (s_probeSumMs / frames) : 0.0;
+    double maxMs = s_probeMaxMs;
+    int minHz = s_probeMinHz;
+    uint32_t hzB[5], dtB[5];
+    memcpy(hzB, s_probeHzBuckets, sizeof(hzB));
+    memcpy(dtB, s_probeDtBuckets, sizeof(dtB));
+    uint32_t slowCount = s_probeSlowCount;
+    uint32_t slowStart = (s_probeSlowCount < PROBE_SLOW_CAP) ? 0 : s_probeSlowHead;
+    for (uint32_t i = 0; i < slowCount; i++) {
+        slowsCopy[i] = s_probeSlows[(slowStart + i) % PROBE_SLOW_CAP];
+    }
+    uint32_t reqCount = s_probeReqCount;
+    uint32_t reqStart = (s_probeReqCount < PROBE_REQ_CAP) ? 0 : s_probeReqHead;
+    for (uint32_t i = 0; i < reqCount; i++) {
+        reqsCopy[i] = s_probeReqs[(reqStart + i) % PROBE_REQ_CAP];
+    }
+    os_unfair_lock_unlock(&s_probeLock);
+
+    double dur = (start > 0.0 && end > start) ? (end - start) : 0.0;
+    NSMutableString *out = [NSMutableString string];
+    [out appendString:@"=== CAHighFPS Probe ===\n"];
+    [out appendFormat:@"host: %@ | plistKey: %@ | maxFPS: %ld | LPM: %@\n",
+                      hostPath.lastPathComponent ?: @"?",
+                      hostKey ? @"yes" : @"MISSING",
+                      (long)maxFPS,
+                      lpm ? @"ON" : @"off"];
+    [out appendFormat:@"mode: %@ | speed: %gx | dur: %.2fs | frames: %u | avg: %.2fms | max: %.2fms | minHz: %d\n",
+                      rateText, s_animSpeed, dur, frames, avgMs, maxMs, minHz];
+    [out appendFormat:@"vsyncHz: 120+:%u | 90-114:%u | 80:%u | 60:%u | <60:%u\n",
+                      hzB[0], hzB[1], hzB[2], hzB[3], hzB[4]];
+    [out appendFormat:@"actualMs: <=9.5:%u | <=13.5:%u | <=18.5:%u | <=28:%u | >28:%u\n",
+                      dtB[0], dtB[1], dtB[2], dtB[3], dtB[4]];
+    [out appendFormat:@"slowFrames (last %u):\n", slowCount];
+    for (uint32_t i = 0; i < slowCount; i++) {
+        ProbeSlowFrame *sf = &slowsCopy[i];
+        [out appendFormat:@"  t=%.2fs dt=%.1fms vsync=%dHz(%.1fms) [%s]\n",
+                          sf->t, sf->dtMs, sf->vsyncHz, sf->vsyncMs, sf->phase ?: "?"];
+    }
+    [out appendFormat:@"requests (last %u):\n", reqCount];
+    for (uint32_t i = 0; i < reqCount; i++) {
+        ProbeReqEntry *e = &reqsCopy[i];
+        const char *sname = (e->src >= 0 && e->src < SrcCount) ? kProbeSourceNames[e->src] : "?";
+        [out appendFormat:@"  %s %.0f-%.0f/%.0f -> %.0f-%.0f/%.0f [%s]\n",
+                          sname,
+                          e->orig.minimum, e->orig.maximum, e->orig.preferred,
+                          e->mapped.minimum, e->mapped.maximum, e->mapped.preferred,
+                          e->phase ?: "?"];
+    }
+    return out;
+}
+
+@end
+
 static NSString *AnimSpeedStatusText(void) {
     NSInteger eligible = 0;
     NSInteger matched = 0;
@@ -560,11 +829,12 @@ static NSString *AnimSpeedStatusText(void) {
     NSString *rateText = (rateMode == RefreshRateModeForce60) ? @"Force 60Hz"
         : (rateMode == RefreshRateModeForce120) ? @"Force 120Hz"
         : @"Auto (120Hz scroll/1s settle)";
-    return [NSString stringWithFormat:@"Speed: %@ (%ld/%ld windows)\nRate: %@\nplist key in %@: %@ · Low Power: %@\n%@",
+    return [NSString stringWithFormat:@"Speed: %@ (%ld/%ld windows)\nRate: %@\n%@\nplist key in %@: %@ · Low Power: %@\n%@",
             speedText,
             (long)matched,
             (long)eligible,
             rateText,
+            [[PassiveFrameProbe sharedInstance] shortSummary],
             hostPath.lastPathComponent ?: @"?",
             hostKey ? @"yes" : @"MISSING (no 120Hz)",
             [NSProcessInfo processInfo].lowPowerModeEnabled ? @"ON (caps 60)" : @"off",
@@ -586,6 +856,8 @@ static AnimSpeedHUDView *s_animHUD = nil;
     UILabel *_statusLabel;
     UISegmentedControl *_speedControl;
     UISegmentedControl *_rateControl;
+    UIButton *_probeButton;
+    UIButton *_copyButton;
     BOOL _expanded;
     BOOL _dragging;
     CGPoint _position; // pill center as fraction of safe area: x 0 = left edge, 1 = right edge
@@ -647,6 +919,17 @@ static AnimSpeedHUDView *s_animHUD = nil;
     _statusLabel.font = [UIFont systemFontOfSize:11.0];
     _statusLabel.textColor = [UIColor lightGrayColor];
 
+    _probeButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [_probeButton setTitle:@"Probe: ON" forState:UIControlStateNormal];
+    [_probeButton addTarget:self action:@selector(probeTapped) forControlEvents:UIControlEventTouchUpInside];
+
+    _copyButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [_copyButton setTitle:@"Copy Log" forState:UIControlStateNormal];
+    [_copyButton addTarget:self action:@selector(copyLogTapped) forControlEvents:UIControlEventTouchUpInside];
+
+    UIStackView *probeButtons = [[UIStackView alloc] initWithArrangedSubviews:@[_probeButton, _copyButton]];
+    probeButtons.distribution = UIStackViewDistributionFillEqually;
+
     UIButton *hideButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [hideButton setTitle:@"Hide HUD" forState:UIControlStateNormal];
     [hideButton addTarget:self action:@selector(hideTapped) forControlEvents:UIControlEventTouchUpInside];
@@ -658,7 +941,7 @@ static AnimSpeedHUDView *s_animHUD = nil;
     UIStackView *buttons = [[UIStackView alloc] initWithArrangedSubviews:@[hideButton, resetButton]];
     buttons.distribution = UIStackViewDistributionFillEqually;
 
-    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[title, _speedControl, _rateControl, _statusLabel, buttons]];
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[title, _speedControl, _rateControl, _statusLabel, probeButtons, buttons]];
     stack.axis = UILayoutConstraintAxisVertical;
     stack.spacing = 8.0;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
@@ -728,7 +1011,8 @@ static AnimSpeedHUDView *s_animHUD = nil;
     NSString *rateShort = (rateMode == RefreshRateModeForce60) ? @"60"
         : (rateMode == RefreshRateModeForce120) ? @"120"
         : @"A";
-    _pillLabel.text = [NSString stringWithFormat:@"%@ · %@", speedShort, rateShort];
+    BOOL probing = [[PassiveFrameProbe sharedInstance] isRunning];
+    _pillLabel.text = [NSString stringWithFormat:@"%@ · %@%@", speedShort, rateShort, probing ? @" ●" : @""];
     NSInteger index = UISegmentedControlNoSegment;
     for (NSInteger i = 0; i < kAnimSpeedCount; i++) {
         if (fabsf(kAnimSpeeds[i] - s_animSpeed) < 0.01f) {
@@ -738,6 +1022,7 @@ static AnimSpeedHUDView *s_animHUD = nil;
     }
     _speedControl.selectedSegmentIndex = index;
     _rateControl.selectedSegmentIndex = rateMode;
+    [_probeButton setTitle:(probing ? @"Probe: OFF" : @"Probe: ON") forState:UIControlStateNormal];
     _statusLabel.text = AnimSpeedStatusText();
     [self setNeedsLayout];
 }
@@ -801,6 +1086,32 @@ static AnimSpeedHUDView *s_animHUD = nil;
     atomic_store_explicit(&s_rateMode, (int)i, memory_order_relaxed);
     [[NSUserDefaults standardUserDefaults] setInteger:i forKey:kRateModeKey];
     [self refresh];
+}
+
+- (void)probeTapped {
+    PassiveFrameProbe *probe = [PassiveFrameProbe sharedInstance];
+    if ([probe isRunning]) {
+        [probe stop];
+    } else {
+        [probe start];
+    }
+    [self refresh];
+}
+
+- (void)resetCopyButtonTitle {
+    [_copyButton setTitle:@"Copy Log" forState:UIControlStateNormal];
+}
+
+- (void)copyLogTapped {
+    NSString *report = [[PassiveFrameProbe sharedInstance] buildReport];
+    [UIPasteboard generalPasteboard].string = report;
+    [_copyButton setTitle:@"Copied!" forState:UIControlStateNormal];
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf resetCopyButtonTitle];
+    });
 }
 
 - (void)hideTapped {
