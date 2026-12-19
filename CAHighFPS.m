@@ -2,6 +2,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <Metal/Metal.h>
 #import <objc/runtime.h>
+#include <stdatomic.h>
 #include <TargetConditionals.h>
 
 #if TARGET_OS_IOS
@@ -30,6 +31,23 @@ static inline CAFrameRateRange CAFrameRateRangeMake(float minimum, float maximum
 
 #define FPS_HIGH 120.0f
 #define FPS_STOCK_MAX 60.0f   // at or below this, Apple's own choice is kept
+#define SCROLL_SETTLE_HOLD_SECONDS 1.0
+
+// Lock-free touch/deceleration state: keeps refresh pinned at 120/120/120 while a scroll
+// view is dragged, coasting, or settling, then reverts cleanly to the stock-except-80 rule.
+static atomic_bool s_isTouching;
+static _Atomic double s_lastScrollActivityTime;
+
+static inline void MarkScrollActivity(void) {
+    atomic_store_explicit(&s_lastScrollActivityTime, CACurrentMediaTime(), memory_order_relaxed);
+}
+
+static inline BOOL IsScrollMotionActive(void) {
+    if (atomic_load_explicit(&s_isTouching, memory_order_relaxed)) return YES;
+    double last = atomic_load_explicit(&s_lastScrollActivityTime, memory_order_relaxed);
+    if (last <= 0.0) return NO;
+    return (CACurrentMediaTime() - last) < SCROLL_SETTLE_HOLD_SECONDS;
+}
 
 #pragma mark - Stock-Except-80 Rule
 
@@ -58,6 +76,20 @@ static inline NSInteger NoEightyFPS(NSInteger fps) {
 // Metal: an interval shorter than a 60Hz frame asks for more than 60fps, so give it 120.
 static inline CFTimeInterval NoEightyDuration(CFTimeInterval duration) {
     return (duration < (1.0 / FPS_STOCK_MAX) * 0.99) ? (1.0 / FPS_HIGH) : duration;
+}
+
+static inline CAFrameRateRange EffectiveRange(CAFrameRateRange r) {
+    if (IsScrollMotionActive()) {
+        return CAFrameRateRangeMake(FPS_HIGH, FPS_HIGH, FPS_HIGH);
+    }
+    return NoEightyRange(r);
+}
+
+static inline NSInteger EffectiveFPS(NSInteger fps) {
+    if (IsScrollMotionActive()) {
+        return (NSInteger)FPS_HIGH;
+    }
+    return NoEightyFPS(fps);
 }
 
 #pragma mark - Debug Badge (only in builds made with -DCAHIGHFPS_DEBUG=1)
@@ -134,9 +166,9 @@ static void DebugNote(NoEightySource src, CAFrameRateRange from, CAFrameRateRang
 }
 #endif
 
-// NoEightyRange plus, in debug builds, a badge note whenever the rule changed the request.
+// EffectiveRange plus, in debug builds, a badge note whenever the rule changed the request.
 static inline CAFrameRateRange MapRange(NoEightySource src, CAFrameRateRange r) {
-    CAFrameRateRange mapped = NoEightyRange(r);
+    CAFrameRateRange mapped = EffectiveRange(r);
 #if CAHIGHFPS_DEBUG && TARGET_OS_IOS
     if (!RangeEqual(r, mapped)) DebugNote(src, r, mapped);
 #else
@@ -179,8 +211,8 @@ static __thread BOOL s_inSetFPS; // guards against CA's fps/range setters callin
 
 - (void)highfps_addToRunLoop:(NSRunLoop *)runloop forMode:(NSRunLoopMode)mode {
     if (@available(iOS 15.0, *)) {
-        // A link the app never configured runs at "display maximum", where iOS may pick 80.
-        if (self.preferredFramesPerSecond == 0) {
+        // A link the app never configured (or any link added during scroll/coast) runs at 120 instead of dropping to 80/60.
+        if (self.preferredFramesPerSecond == 0 || IsScrollMotionActive()) {
             self.preferredFrameRateRange = self.preferredFrameRateRange; // re-set through the hook below
         }
     }
@@ -192,7 +224,7 @@ static __thread BOOL s_inSetFPS; // guards against CA's fps/range setters callin
 }
 
 - (void)highfps_setPreferredFramesPerSecond:(NSInteger)fps {
-    NSInteger mapped = NoEightyFPS(fps);
+    NSInteger mapped = EffectiveFPS(fps);
 #if CAHIGHFPS_DEBUG
     if (mapped != fps) (void)MapRange(SrcLink, CAFrameRateRangeMake(0, (float)fps, (float)fps)); // badge note only
 #endif
@@ -217,7 +249,15 @@ static __thread BOOL s_inSetFPS; // guards against CA's fps/range setters callin
 
 @implementation UIScrollView (HighFPS)
 
+- (void)highfps_setContentOffset:(CGPoint)contentOffset {
+    if (self.isDragging || self.isDecelerating) {
+        MarkScrollActivity();
+    }
+    [self highfps_setContentOffset:contentOffset];
+}
+
 - (void)highfps_setFrameRateRange:(CAFrameRateRange)range {
+    MarkScrollActivity();
     [self highfps_setFrameRateRange:MapRange(SrcScroll, range)];
 }
 
@@ -233,11 +273,43 @@ static __thread BOOL s_inSetFPS; // guards against CA's fps/range setters callin
 @implementation UIGestureRecognizer (HighFPS)
 
 - (void)highfps_setFrameRateRange:(CAFrameRateRange)range {
+    MarkScrollActivity();
     [self highfps_setFrameRateRange:MapRange(SrcGesture, range)];
 }
 
 - (CAFrameRateRange)highfps_frameRateRange {
     return MapRange(SrcGesture, [self highfps_frameRateRange]);
+}
+
+@end
+
+#pragma mark - UIWindow Touch Tracking (Multi-Touch Safe)
+
+@interface UIWindow (HighFPS)
+@end
+
+@implementation UIWindow (HighFPS)
+
+- (void)highfps_sendEvent:(UIEvent *)event {
+    if (event.type == UIEventTypeTouches) {
+        BOOL anyActive = NO;
+        BOOL sawTouch = NO;
+        for (UITouch *touch in [event allTouches]) {
+            sawTouch = YES;
+            UITouchPhase phase = touch.phase;
+            if (phase == UITouchPhaseBegan ||
+                phase == UITouchPhaseMoved ||
+                phase == UITouchPhaseStationary) {
+                anyActive = YES;
+                break;
+            }
+        }
+        if (sawTouch) {
+            atomic_store_explicit(&s_isTouching, anyActive, memory_order_relaxed);
+            MarkScrollActivity();
+        }
+    }
+    [self highfps_sendEvent:event];
 }
 
 @end
@@ -296,13 +368,13 @@ static __thread BOOL s_inSetFPS; // guards against CA's fps/range setters callin
 
 - (void)highfps_setFrameRateRange:(CAFrameRateRange)range {
     @try {
-        [self highfps_setFrameRateRange:NoEightyRange(range)];
+        [self highfps_setFrameRateRange:EffectiveRange(range)];
     } @catch (NSException *e) {
     }
 }
 
 - (CAFrameRateRange)highfps_frameRateRange {
-    return NoEightyRange([self highfps_frameRateRange]);
+    return EffectiveRange([self highfps_frameRateRange]);
 }
 
 @end
@@ -768,6 +840,7 @@ static void StartAnimHUDTimer(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSTimer *timer = [NSTimer timerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) {
+            if (IsScrollMotionActive()) return;
             AttachAnimSpeedHUD();
         }];
         [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
@@ -830,7 +903,10 @@ static void InitSwizzling(void) {
             SwizzleInstanceMethod(dlClass, @selector(setPreferredFramesPerSecond:), @selector(highfps_setPreferredFramesPerSecond:));
         }
 
-        // 2. UIScrollView / UIGestureRecognizer private frame-rate requests
+        // 2. UIScrollView / UIGestureRecognizer scrolling & private frame-rate requests
+        if (class_getInstanceMethod([UIScrollView class], @selector(setContentOffset:))) {
+            SwizzleInstanceMethod([UIScrollView class], @selector(setContentOffset:), @selector(highfps_setContentOffset:));
+        }
         Class uikitClasses[] = { [UIScrollView class], [UIGestureRecognizer class] };
         for (size_t i = 0; i < sizeof(uikitClasses) / sizeof(uikitClasses[0]); i++) {
             Class cls = uikitClasses[i];
@@ -840,6 +916,11 @@ static void InitSwizzling(void) {
             if (class_getInstanceMethod(cls, getRangeSEL)) {
                 SwizzleInstanceMethod(cls, getRangeSEL, @selector(highfps_frameRateRange));
             }
+        }
+
+        // 2b. UIWindow touch tracking
+        if (class_getInstanceMethod([UIWindow class], @selector(sendEvent:))) {
+            SwizzleInstanceMethod([UIWindow class], @selector(sendEvent:), @selector(highfps_sendEvent:));
         }
 #endif
 
