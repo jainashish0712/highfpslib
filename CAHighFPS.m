@@ -33,8 +33,15 @@ static inline CAFrameRateRange CAFrameRateRangeMake(float minimum, float maximum
 #define FPS_STOCK_MAX 60.0f   // at or below this, Apple's own choice is kept
 #define SCROLL_SETTLE_HOLD_SECONDS 1.0
 
+typedef NS_ENUM(int, RefreshRateMode) {
+    RefreshRateModeAuto = 0,     // 120Hz active/decel/1s settle, stock-except-80 when idle (default)
+    RefreshRateModeForce60 = 1,  // Force constant 60/60/60 (debug comparison)
+    RefreshRateModeForce120 = 2  // Force constant 120/120/120 (debug comparison)
+};
+
 // Lock-free touch/deceleration state: keeps refresh pinned at 120/120/120 while a scroll
 // view is dragged, coasting, or settling, then reverts cleanly to the stock-except-80 rule.
+static atomic_int s_rateMode; // defaults to RefreshRateModeAuto (0)
 static atomic_bool s_isTouching;
 static _Atomic double s_lastScrollActivityTime;
 
@@ -79,17 +86,36 @@ static inline CFTimeInterval NoEightyDuration(CFTimeInterval duration) {
 }
 
 static inline CAFrameRateRange EffectiveRange(CAFrameRateRange r) {
-    if (IsScrollMotionActive()) {
+    int mode = atomic_load_explicit(&s_rateMode, memory_order_relaxed);
+    if (mode == RefreshRateModeForce60) {
+        return CAFrameRateRangeMake(FPS_STOCK_MAX, FPS_STOCK_MAX, FPS_STOCK_MAX);
+    }
+    if (mode == RefreshRateModeForce120 || IsScrollMotionActive()) {
         return CAFrameRateRangeMake(FPS_HIGH, FPS_HIGH, FPS_HIGH);
     }
     return NoEightyRange(r);
 }
 
 static inline NSInteger EffectiveFPS(NSInteger fps) {
-    if (IsScrollMotionActive()) {
+    int mode = atomic_load_explicit(&s_rateMode, memory_order_relaxed);
+    if (mode == RefreshRateModeForce60) {
+        return (NSInteger)FPS_STOCK_MAX;
+    }
+    if (mode == RefreshRateModeForce120 || IsScrollMotionActive()) {
         return (NSInteger)FPS_HIGH;
     }
     return NoEightyFPS(fps);
+}
+
+static inline CFTimeInterval EffectiveDuration(CFTimeInterval duration) {
+    int mode = atomic_load_explicit(&s_rateMode, memory_order_relaxed);
+    if (mode == RefreshRateModeForce60) {
+        return 1.0 / FPS_STOCK_MAX;
+    }
+    if (mode == RefreshRateModeForce120) {
+        return 1.0 / FPS_HIGH;
+    }
+    return NoEightyDuration(duration);
 }
 
 #pragma mark - Debug Badge (only in builds made with -DCAHIGHFPS_DEBUG=1)
@@ -211,8 +237,9 @@ static __thread BOOL s_inSetFPS; // guards against CA's fps/range setters callin
 
 - (void)highfps_addToRunLoop:(NSRunLoop *)runloop forMode:(NSRunLoopMode)mode {
     if (@available(iOS 15.0, *)) {
-        // A link the app never configured (or any link added during scroll/coast) runs at 120 instead of dropping to 80/60.
-        if (self.preferredFramesPerSecond == 0 || IsScrollMotionActive()) {
+        // A link the app never configured (or any link added during scroll/coast or forced mode) runs through our hook.
+        int mode = atomic_load_explicit(&s_rateMode, memory_order_relaxed);
+        if (self.preferredFramesPerSecond == 0 || mode != RefreshRateModeAuto || IsScrollMotionActive()) {
             self.preferredFrameRateRange = self.preferredFrameRateRange; // re-set through the hook below
         }
     }
@@ -231,10 +258,11 @@ static __thread BOOL s_inSetFPS; // guards against CA's fps/range setters callin
     [self highfps_setPreferredFramesPerSecond:mapped];
     if (s_inSetFPS) return;
     if (@available(iOS 15.0, *)) {
-        // fps alone leaves a range iOS may satisfy at 80; pin it too.
-        if (mapped == (NSInteger)FPS_HIGH) {
+        // fps alone leaves a range iOS may satisfy at 80 (or fail to lock 60 in debug Force60 mode); pin it too.
+        if (mapped == (NSInteger)FPS_HIGH || atomic_load_explicit(&s_rateMode, memory_order_relaxed) == RefreshRateModeForce60) {
             s_inSetFPS = YES;
-            self.preferredFrameRateRange = CAFrameRateRangeMake(FPS_HIGH, FPS_HIGH, FPS_HIGH);
+            float f = (float)mapped;
+            self.preferredFrameRateRange = CAFrameRateRangeMake(f, f, f);
             s_inSetFPS = NO;
         }
     }
@@ -402,14 +430,14 @@ static __thread BOOL s_inSetFPS; // guards against CA's fps/range setters callin
 static void (*orig_presentAfterMinimumDuration)(id self, SEL _cmd, CFTimeInterval duration);
 static void highfps_presentAfterMinimumDuration(id self, SEL _cmd, CFTimeInterval duration) {
     if (orig_presentAfterMinimumDuration) {
-        orig_presentAfterMinimumDuration(self, _cmd, NoEightyDuration(duration));
+        orig_presentAfterMinimumDuration(self, _cmd, EffectiveDuration(duration));
     }
 }
 
 static void (*orig_presentDrawable_afterMinimumDuration)(id self, SEL _cmd, id drawable, CFTimeInterval duration);
 static void highfps_presentDrawable_afterMinimumDuration(id self, SEL _cmd, id drawable, CFTimeInterval duration) {
     if (orig_presentDrawable_afterMinimumDuration) {
-        orig_presentDrawable_afterMinimumDuration(self, _cmd, drawable, NoEightyDuration(duration));
+        orig_presentDrawable_afterMinimumDuration(self, _cmd, drawable, EffectiveDuration(duration));
     }
 }
 
@@ -426,6 +454,7 @@ static void highfps_presentDrawable_afterMinimumDuration(id self, SEL _cmd, id d
 static const float kAnimSpeeds[] = {1.0f, 1.25f, 1.5f, 2.0f, 3.0f, 4.0f};
 static const NSInteger kAnimSpeedCount = (NSInteger)(sizeof(kAnimSpeeds) / sizeof(kAnimSpeeds[0]));
 static NSString *const kAnimSpeedKey = @"CAHighFPS.AnimSpeed";
+static NSString *const kRateModeKey = @"CAHighFPS.RateMode";
 static NSString *const kAnimShowHUDKey = @"CAHighFPS.AnimShowHUD";
 static NSString *const kAnimHUDPosKey = @"CAHighFPS.AnimHUDPosition";
 
@@ -455,6 +484,15 @@ static void LoadAnimSpeedSettings(void) {
             s_animSpeed = speed;
         }
     }
+    int savedRate = RefreshRateModeAuto;
+    NSNumber *savedRateNum = AnimNum([ud objectForKey:kRateModeKey]);
+    if (savedRateNum) {
+        int val = savedRateNum.intValue;
+        if (val == RefreshRateModeAuto || val == RefreshRateModeForce60 || val == RefreshRateModeForce120) {
+            savedRate = val;
+        }
+    }
+    atomic_store_explicit(&s_rateMode, savedRate, memory_order_relaxed);
     s_showAnimHUD = YES;
     NSNumber *savedShow = AnimNum([ud objectForKey:kAnimShowHUDKey]);
     if (savedShow) {
@@ -518,10 +556,15 @@ static NSString *AnimSpeedStatusText(void) {
     NSString *speedText = (fabsf(s_animSpeed - 1.0f) < 0.01f)
         ? @"Off (1x)"
         : [NSString stringWithFormat:@"%gx", s_animSpeed];
-    return [NSString stringWithFormat:@"Speed: %@ (%ld/%ld windows)\nplist key in %@: %@ · Low Power: %@\n%@",
+    int rateMode = atomic_load_explicit(&s_rateMode, memory_order_relaxed);
+    NSString *rateText = (rateMode == RefreshRateModeForce60) ? @"Force 60Hz"
+        : (rateMode == RefreshRateModeForce120) ? @"Force 120Hz"
+        : @"Auto (120Hz scroll/1s settle)";
+    return [NSString stringWithFormat:@"Speed: %@ (%ld/%ld windows)\nRate: %@\nplist key in %@: %@ · Low Power: %@\n%@",
             speedText,
             (long)matched,
             (long)eligible,
+            rateText,
             hostPath.lastPathComponent ?: @"?",
             hostKey ? @"yes" : @"MISSING (no 120Hz)",
             [NSProcessInfo processInfo].lowPowerModeEnabled ? @"ON (caps 60)" : @"off",
@@ -542,6 +585,7 @@ static AnimSpeedHUDView *s_animHUD = nil;
     UILabel *_pillLabel;
     UILabel *_statusLabel;
     UISegmentedControl *_speedControl;
+    UISegmentedControl *_rateControl;
     BOOL _expanded;
     BOOL _dragging;
     CGPoint _position; // pill center as fraction of safe area: x 0 = left edge, 1 = right edge
@@ -587,13 +631,16 @@ static AnimSpeedHUDView *s_animHUD = nil;
     _panel.hidden = YES;
 
     UILabel *title = [[UILabel alloc] init];
-    title.text = @"Animation Speed";
+    title.text = @"Animation Speed · Refresh Rate";
     title.font = [UIFont boldSystemFontOfSize:13.0];
     title.textColor = [UIColor whiteColor];
 
     _speedControl = [[UISegmentedControl alloc] initWithItems:@[@"Off", @"1.25x", @"1.5x", @"2x", @"3x", @"4x"]];
     _speedControl.apportionsSegmentWidthsByContent = YES;
     [_speedControl addTarget:self action:@selector(speedChanged) forControlEvents:UIControlEventValueChanged];
+
+    _rateControl = [[UISegmentedControl alloc] initWithItems:@[@"Auto", @"60Hz", @"120Hz"]];
+    [_rateControl addTarget:self action:@selector(rateChanged) forControlEvents:UIControlEventValueChanged];
 
     _statusLabel = [[UILabel alloc] init];
     _statusLabel.numberOfLines = 0;
@@ -611,7 +658,7 @@ static AnimSpeedHUDView *s_animHUD = nil;
     UIStackView *buttons = [[UIStackView alloc] initWithArrangedSubviews:@[hideButton, resetButton]];
     buttons.distribution = UIStackViewDistributionFillEqually;
 
-    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[title, _speedControl, _statusLabel, buttons]];
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[title, _speedControl, _rateControl, _statusLabel, buttons]];
     stack.axis = UILayoutConstraintAxisVertical;
     stack.spacing = 8.0;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
@@ -674,9 +721,14 @@ static AnimSpeedHUDView *s_animHUD = nil;
 }
 
 - (void)refresh {
-    _pillLabel.text = (fabsf(s_animSpeed - 1.0f) < 0.01f)
+    NSString *speedShort = (fabsf(s_animSpeed - 1.0f) < 0.01f)
         ? @"Off"
         : [NSString stringWithFormat:@"%gx", s_animSpeed];
+    int rateMode = atomic_load_explicit(&s_rateMode, memory_order_relaxed);
+    NSString *rateShort = (rateMode == RefreshRateModeForce60) ? @"60"
+        : (rateMode == RefreshRateModeForce120) ? @"120"
+        : @"A";
+    _pillLabel.text = [NSString stringWithFormat:@"%@ · %@", speedShort, rateShort];
     NSInteger index = UISegmentedControlNoSegment;
     for (NSInteger i = 0; i < kAnimSpeedCount; i++) {
         if (fabsf(kAnimSpeeds[i] - s_animSpeed) < 0.01f) {
@@ -685,6 +737,7 @@ static AnimSpeedHUDView *s_animHUD = nil;
         }
     }
     _speedControl.selectedSegmentIndex = index;
+    _rateControl.selectedSegmentIndex = rateMode;
     _statusLabel.text = AnimSpeedStatusText();
     [self setNeedsLayout];
 }
@@ -742,6 +795,14 @@ static AnimSpeedHUDView *s_animHUD = nil;
     [self refresh];
 }
 
+- (void)rateChanged {
+    NSInteger i = _rateControl.selectedSegmentIndex;
+    if (i < RefreshRateModeAuto || i > RefreshRateModeForce120) return;
+    atomic_store_explicit(&s_rateMode, (int)i, memory_order_relaxed);
+    [[NSUserDefaults standardUserDefaults] setInteger:i forKey:kRateModeKey];
+    [self refresh];
+}
+
 - (void)hideTapped {
     s_showAnimHUD = NO;
     [[NSUserDefaults standardUserDefaults] setBool:NO forKey:kAnimShowHUDKey];
@@ -751,7 +812,9 @@ static AnimSpeedHUDView *s_animHUD = nil;
 
 - (void)resetTapped {
     [[NSUserDefaults standardUserDefaults] removeObjectForKey:kAnimSpeedKey];
+    [[NSUserDefaults standardUserDefaults] removeObjectForKey:kRateModeKey];
     s_animSpeed = ANIM_SPEED_DEFAULT;
+    atomic_store_explicit(&s_rateMode, RefreshRateModeAuto, memory_order_relaxed);
     ApplyAnimationSpeedToAllWindows();
     [self refresh];
 }
