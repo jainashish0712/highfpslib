@@ -127,8 +127,8 @@ typedef NS_ENUM(int, NoEightySource) { SrcScroll, SrcGesture, SrcAnim, SrcLink, 
 static const char *kProbeSourceNames[SrcCount] = { "scroll", "gesture", "anim", "link" };
 static atomic_bool s_probeActive; // default NO: zero cost & zero behavior change when off
 
-#define PROBE_REQ_CAP 12
-#define PROBE_SLOW_CAP 10
+#define PROBE_REQ_CAP 16
+#define PROBE_SLOW_CAP 20
 
 typedef struct {
     int src;
@@ -154,6 +154,7 @@ static double s_probeMaxMs;
 static int s_probeMinHz;
 static uint32_t s_probeHzBuckets[5]; // 120+, 90-114, 75-89 (80), 55-74 (60), <55
 static uint32_t s_probeDtBuckets[5]; // <=9.5, <=13.5, <=18.5, <=28, >28
+static uint32_t s_probeSrcCounts[SrcCount];
 static ProbeReqEntry s_probeReqs[PROBE_REQ_CAP];
 static uint32_t s_probeReqHead;
 static uint32_t s_probeReqCount;
@@ -180,6 +181,7 @@ static inline void ProbeResetLocked(double now) {
     s_probeMinHz = 0;
     memset(s_probeHzBuckets, 0, sizeof(s_probeHzBuckets));
     memset(s_probeDtBuckets, 0, sizeof(s_probeDtBuckets));
+    memset(s_probeSrcCounts, 0, sizeof(s_probeSrcCounts));
     s_probeReqHead = 0;
     s_probeReqCount = 0;
     s_probeSlowHead = 0;
@@ -190,6 +192,7 @@ static inline void ProbeRecordRequest(NoEightySource src, CAFrameRateRange orig,
     if (!atomic_load_explicit(&s_probeActive, memory_order_relaxed)) return;
     const char *phase = ProbePhaseName();
     os_unfair_lock_lock(&s_probeLock);
+    if (src >= 0 && src < SrcCount) s_probeSrcCounts[src]++;
     ProbeReqEntry *e = &s_probeReqs[s_probeReqHead];
     e->src = (int)src;
     e->orig = orig;
@@ -662,6 +665,11 @@ static void ApplyAnimationSpeedToAllWindows(void) {
     atomic_store_explicit(&s_probeActive, YES, memory_order_relaxed);
 
     _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(onTick:)];
+    if (@available(iOS 15.0, *)) {
+        // Explicit 120/120/120 lets CADisplayLink observe real ProMotion 120Hz cadence
+        // (CAFrameRateRangeDefault can be throttled to 60Hz by Core Animation).
+        _link.preferredFrameRateRange = CAFrameRateRangeMake(FPS_HIGH, FPS_HIGH, FPS_HIGH);
+    }
     s_inProbeLink = YES;
     [_link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
     s_inProbeLink = NO;
@@ -758,9 +766,10 @@ static void ApplyAnimationSpeedToAllWindows(void) {
     double avgMs = (frames > 0) ? (s_probeSumMs / frames) : 0.0;
     double maxMs = s_probeMaxMs;
     int minHz = s_probeMinHz;
-    uint32_t hzB[5], dtB[5];
+    uint32_t hzB[5], dtB[5], srcC[SrcCount];
     memcpy(hzB, s_probeHzBuckets, sizeof(hzB));
     memcpy(dtB, s_probeDtBuckets, sizeof(dtB));
+    memcpy(srcC, s_probeSrcCounts, sizeof(srcC));
     uint32_t slowCount = s_probeSlowCount;
     uint32_t slowStart = (s_probeSlowCount < PROBE_SLOW_CAP) ? 0 : s_probeSlowHead;
     for (uint32_t i = 0; i < slowCount; i++) {
@@ -787,6 +796,8 @@ static void ApplyAnimationSpeedToAllWindows(void) {
                       hzB[0], hzB[1], hzB[2], hzB[3], hzB[4]];
     [out appendFormat:@"actualMs: <=9.5:%u | <=13.5:%u | <=18.5:%u | <=28:%u | >28:%u\n",
                       dtB[0], dtB[1], dtB[2], dtB[3], dtB[4]];
+    [out appendFormat:@"reqCounts: scroll:%u | gesture:%u | anim:%u | link:%u\n",
+                      srcC[SrcScroll], srcC[SrcGesture], srcC[SrcAnim], srcC[SrcLink]];
     [out appendFormat:@"slowFrames (last %u):\n", slowCount];
     for (uint32_t i = 0; i < slowCount; i++) {
         ProbeSlowFrame *sf = &slowsCopy[i];
